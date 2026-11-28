@@ -1,0 +1,94 @@
+name: Elmo Runtime Smoke (Stub only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: elmo-runtime-smoke
+  cancel-in-progress: false
+
+jobs:
+  runtime-smoke:
+    if: github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: upstream-elmo
+
+    env:
+      COMPOSE_FILE: e2e/.elmo/elmo.yaml:e2e/worker-override.yaml:e2e/modes.yaml
+      COMPOSE_PROJECT_NAME: jx-elmo-runtime-${{ github.run_id }}
+      DISABLE_TELEMETRY: "1"
+      CI: "true"
+
+    steps:
+      - name: Checkout public CI harness
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout frozen upstream Elmo source
+        uses: actions/checkout@v7
+        with:
+          repository: elmohq/elmo
+          ref: 1f6994348cb3a690b7441860d26f928bf781300c
+          path: upstream-elmo
+          persist-credentials: false
+
+      - name: Verify source pin and runner capacity
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          expected="1f6994348cb3a690b7441860d26f928bf781300c"
+          test "$actual" = "$expected"
+          echo "UPSTREAM_COMMIT=$actual"
+          echo "CPU_COUNT=$(nproc)"
+          free -h
+          df -h "$GITHUB_WORKSPACE"
+          available_kb="$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)"
+          free_disk_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'END {print $4}')"
+          if (( available_kb < 8388608 )); then
+            echo "::error::Runner has less than 8 GiB available memory."
+            exit 1
+          fi
+          if (( free_disk_kb < 8388608 )); then
+            echo "::error::Runner has less than 8 GiB free disk."
+            exit 1
+          fi
+          docker version
+          docker buildx version
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 12.18.0
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Run Elmo synthetic runtime acceptance
+        run: bash "$GITHUB_WORKSPACE/scripts/run-elmo-runtime-e2e.sh"
+
+      - name: Collect failure diagnostics (no secrets)
+        if: failure()
+        run: |
+          set +e
+          docker compose ps
+          docker compose logs --no-color --tail=150 postgres web worker db-migrate mode-databases db-migrate-cloud db-migrate-whitelabel
+          free -h
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Stop and remove disposable CI containers and volumes
+        if: always()
+        run: |
+          set +e
+          docker compose down --volumes --remove-orphans
