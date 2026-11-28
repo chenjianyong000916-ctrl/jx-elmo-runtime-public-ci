@@ -1,0 +1,9 @@
+{
+  "schema_version": 1,
+  "source_repository": "https://github.com/elmohq/elmo",
+  "source_commit": "1f6994348cb3a690b7441860d26f928bf781300c",
+  "license": "MIT",
+  "license_file": "LICENSE.md",
+  "checkout_mode": "public_source_checkout_at_runtime",
+  "upstream_source_is_not_copied_into_this_repository": true
+}
