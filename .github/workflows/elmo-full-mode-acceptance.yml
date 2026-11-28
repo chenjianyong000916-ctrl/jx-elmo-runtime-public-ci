@@ -1,0 +1,315 @@
+name: Elmo Full Deployment-Mode Acceptance (Stub only)
+
+on:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: elmo-full-mode-acceptance
+  cancel-in-progress: false
+
+jobs:
+  deployment-modes:
+    name: Local, Cloud, Whitelabel and Demo E2E
+    if: github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+
+    defaults:
+      run:
+        shell: bash
+        working-directory: upstream-elmo
+
+    env:
+      COMPOSE_FILE: e2e/.elmo/elmo.yaml:e2e/worker-override.yaml:e2e/modes.yaml
+      COMPOSE_PROJECT_NAME: jx-elmo-modes-${{ github.run_id }}
+      DISABLE_TELEMETRY: "1"
+      CI: "true"
+
+    steps:
+      - name: Checkout public test harness
+        uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+
+      - name: Checkout frozen upstream Elmo source
+        uses: actions/checkout@v7
+        with:
+          repository: elmohq/elmo
+          ref: 1f6994348cb3a690b7441860d26f928bf781300c
+          path: upstream-elmo
+          persist-credentials: false
+
+      - name: Verify source pin and runner capacity
+        run: |
+          set -euo pipefail
+          actual="$(git rev-parse HEAD)"
+          expected="1f6994348cb3a690b7441860d26f928bf781300c"
+          test "$actual" = "$expected"
+          echo "UPSTREAM_COMMIT=$actual"
+          echo "CPU_COUNT=$(nproc)"
+          free -h
+          df -h "$GITHUB_WORKSPACE"
+          available_kb="$(awk '/MemAvailable:/ {print $2}' /proc/meminfo)"
+          free_disk_kb="$(df -Pk "$GITHUB_WORKSPACE" | awk 'END {print $4}')"
+          if (( available_kb < 8388608 )); then
+            echo "::error::Runner has less than 8 GiB available memory."
+            exit 1
+          fi
+          if (( free_disk_kb < 8388608 )); then
+            echo "::error::Runner has less than 8 GiB free disk."
+            exit 1
+          fi
+          docker version
+          docker buildx version
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 12.18.0
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install upstream dependencies
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Install Playwright Chromium
+        run: pnpm -C apps/web exec playwright install chromium
+
+      - name: Build Elmo CLI
+        run: pnpm -C apps/cli build
+
+      - name: Generate isolated synthetic E2E configuration
+        run: |
+          set -euo pipefail
+          mkdir -p e2e/.elmo
+          (
+            cd e2e
+            npx tsx cli-driver.ts "$PWD/.elmo" "$GITHUB_WORKSPACE/upstream-elmo"
+          )
+          test -s e2e/.elmo/.env
+          cat >> e2e/.elmo/.env <<'PATCH'
+
+          # Public CI safety overrides; placeholders only, never real credentials.
+          ADMIN_API_KEYS=test-api-key-e2e
+          ONBOARDING_LLM_TARGET=stub:stub
+          SENTRY_DSN=https://examplePublicKey@o0.ingest.sentry.io/0
+          DISABLE_TELEMETRY=1
+          PATCH
+
+      - name: Validate disposable Compose configuration
+        run: docker compose config --quiet
+
+      - name: Build Elmo web, migration and worker images
+        run: docker buildx bake -f e2e/docker-bake.hcl --progress=plain
+
+      - name: Start all four deployment modes
+        run: docker compose up -d --no-build web web-cloud web-whitelabel web-demo
+
+      - name: Wait for all deployment modes
+        run: |
+          bash e2e/wait-for-web.sh \
+            http://localhost:1515/ \
+            http://localhost:1516/ \
+            http://localhost:1517/ \
+            http://localhost:1518/
+
+      - name: Seed synthetic fixtures in isolated databases
+        run: |
+          cd e2e
+          npx tsx seed.ts
+
+      - name: Local mode browser E2E
+        run: pnpm -C e2e exec playwright test --project=local --reporter=list,github
+
+      - name: Local mode API and MCP E2E
+        run: pnpm test:api
+
+      - name: Start no-network stub worker
+        run: docker compose up -d --no-build worker
+
+      - name: Verify worker job processing and mention judging
+        run: pnpm -C e2e exec playwright test --project=worker --reporter=list,github
+
+      - name: Stop worker before deployment-mode fixture suites
+        run: docker compose stop worker
+
+      - name: Cloud mode browser E2E (includes reports-disabled assertion)
+        run: pnpm -C e2e exec playwright test --project=cloud --reporter=list,github
+
+      - name: Cloud mode API E2E and plan enforcement
+        run: pnpm test:api:cloud
+
+      - name: Whitelabel mode browser E2E (includes reports-available assertion)
+        run: pnpm -C e2e exec playwright test --project=whitelabel --reporter=list,github
+
+      - name: Re-seed synthetic fixtures before read-only demo checks
+        run: |
+          cd e2e
+          npx tsx seed.ts
+
+      - name: Demo mode browser E2E and read-only enforcement
+        run: pnpm -C e2e exec playwright test --project=demo --reporter=list,github
+
+      - name: Demo mode API E2E and write refusal
+        run: pnpm test:api:demo
+
+      - name: Validate combined OpenAPI responses
+        run: pnpm validate:spec
+
+      - name: Verify database persistence across PostgreSQL restart
+        run: |
+          set -euo pipefail
+          marker="jx-elmo-modes-${GITHUB_RUN_ID}"
+          for db in elmo elmo_cloud elmo_whitelabel; do
+            docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d "$db" \
+              -c "INSERT INTO organization (id, name, slug, created_at) VALUES ('$marker', '$marker', '$marker', NOW()) ON CONFLICT (id) DO NOTHING"
+          done
+          docker compose stop web web-cloud web-whitelabel web-demo
+          docker compose restart postgres
+          ready=0
+          for attempt in $(seq 1 60); do
+            if docker compose exec -T postgres pg_isready -U postgres -d postgres >/dev/null 2>&1; then
+              ready=1
+              break
+            fi
+            sleep 2
+          done
+          test "$ready" = "1"
+          for db in elmo elmo_cloud elmo_whitelabel; do
+            found="$(docker compose exec -T postgres psql -v ON_ERROR_STOP=1 -U postgres -d "$db" -Atc "SELECT count(*) FROM organization WHERE id = '$marker'")"
+            test "$found" = "1"
+            echo "PERSISTENCE_PASS database=$db"
+          done
+
+      - name: Collect failure diagnostics (no credentials)
+        if: failure()
+        run: |
+          set +e
+          docker compose ps
+          docker compose logs --no-color --tail=150 postgres web web-cloud web-whitelabel web-demo worker mode-databases db-migrate db-migrate-cloud db-migrate-whitelabel
+          free -h
+          df -h "$GITHUB_WORKSPACE"
+
+      - name: Stop and remove disposable CI containers and volumes
+        if: always()
+        run: |
+          set +e
+          docker compose down --volumes --remove-orphans
+
+  scheduling-policy:
+    name: Local and Cloud Scheduling Policy
+    if: github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+
+    defaults:
+      run:
+        shell: bash
+
+    env:
+      DATABASE_URL: postgres://elmo:elmo@localhost:5432/elmo
+      BETTER_AUTH_SECRET: scheduling-policy-ci-secret-0123456789
+      APP_URL: http://localhost:3000
+      DISABLE_TELEMETRY: "1"
+
+    services:
+      postgres:
+        image: postgres:16-alpine
+        env:
+          POSTGRES_USER: elmo
+          POSTGRES_PASSWORD: elmo
+          POSTGRES_DB: elmo
+        ports:
+          - 5432:5432
+        options: >-
+          --health-cmd "pg_isready -U elmo"
+          --health-interval 5s
+          --health-timeout 5s
+          --health-retries 10
+
+    steps:
+      - name: Checkout frozen upstream Elmo source
+        uses: actions/checkout@v7
+        with:
+          repository: elmohq/elmo
+          ref: 1f6994348cb3a690b7441860d26f928bf781300c
+          persist-credentials: false
+
+      - name: Setup pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 12.18.0
+          run_install: false
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install upstream dependencies
+        run: pnpm install --no-frozen-lockfile
+
+      - name: Apply database migrations
+        run: pnpm -C packages/lib exec drizzle-kit migrate
+
+      - name: Seed synthetic scheduling fixtures
+        run: pnpm -C e2e exec tsx seed.ts
+
+      - name: Verify local fixed volume, cadence and future scheduling
+        env:
+          DEPLOYMENT_MODE: local
+          SCRAPE_TARGETS: stub:stub
+          TYPESAFE_API_KEY: stub
+        run: |
+          set -euo pipefail
+          ELMO_ENCRYPTION_KEY="$(openssl rand -base64 32)" \
+            nohup pnpm -C apps/worker start > "$RUNNER_TEMP/worker-local.log" 2>&1 &
+          worker_pid=$!
+          cleanup() {
+            kill "$worker_pid" 2>/dev/null || true
+            wait "$worker_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sleep 15
+          npx tsx e2e/scheduling/verify-scheduling.ts local
+          cleanup
+          trap - EXIT
+
+      - name: Verify cloud plan policy, metering, cancellation and revival
+        env:
+          DEPLOYMENT_MODE: cloud
+          SCRAPE_TARGETS: chatgpt:stub,perplexity:stub,gemini:stub,copilot:stub,claude:stub,claude:stub:online
+          TYPESAFE_API_KEY: stub
+          STRIPE_SECRET_KEY: sk_test_ci
+          STRIPE_WEBHOOK_SECRET: whsec_ci
+          RESEND_API_KEY: re_ci
+          RESEND_FROM_EMAIL: Elmo <ci@example.com>
+          GOOGLE_CLIENT_ID: ci
+          GOOGLE_CLIENT_SECRET: ci
+        run: |
+          set -euo pipefail
+          nohup pnpm -C apps/worker start > "$RUNNER_TEMP/worker-cloud.log" 2>&1 &
+          worker_pid=$!
+          cleanup() {
+            kill "$worker_pid" 2>/dev/null || true
+            wait "$worker_pid" 2>/dev/null || true
+          }
+          trap cleanup EXIT
+          sleep 15
+          npx tsx e2e/scheduling/verify-scheduling.ts cloud
+          cleanup
+          trap - EXIT
+
+      - name: Collect scheduling worker logs
+        if: failure()
+        run: |
+          set +e
+          cat "$RUNNER_TEMP/worker-local.log" 2>/dev/null || true
+          cat "$RUNNER_TEMP/worker-cloud.log" 2>/dev/null || true
