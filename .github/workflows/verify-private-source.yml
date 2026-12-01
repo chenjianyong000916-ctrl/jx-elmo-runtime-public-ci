@@ -1,0 +1,71 @@
+name: Verify private source read
+
+on:
+  workflow_dispatch:
+    inputs:
+      source_branch:
+        description: 'Allowed private branch: elmo-phase-06-b-physical-acceptance'
+        required: true
+        type: string
+
+permissions: {}
+
+jobs:
+  validate:
+    runs-on: ubuntu-24.04
+    timeout-minutes: 2
+    steps:
+      - name: Require the approved repository, entry ref and source branch
+        shell: python
+        run: |
+          import json
+          import os
+          import sys
+
+          with open(os.environ["GITHUB_EVENT_PATH"], encoding="utf-8") as event:
+              branch = json.load(event).get("inputs", {}).get("source_branch")
+          if (os.environ["GITHUB_REPOSITORY"] != "chenjianyong000916-ctrl/jx-elmo-runtime-public-ci"
+              or os.environ["GITHUB_REF"] != "refs/heads/main"
+              or os.environ.get("GITHUB_REF_PROTECTED") != "true"
+              or branch != "elmo-phase-06-b-physical-acceptance"):
+              sys.exit("Dispatch repository, entry ref or source branch rejected.")
+
+  read:
+    needs: validate
+    runs-on: ubuntu-24.04
+    timeout-minutes: 5
+    environment: private-source-readonly
+    permissions:
+      contents: read
+    steps:
+      - name: Require standard logging
+        if: runner.debug == '1'
+        run: |
+          echo '::error::Disable debug logging before reading private source.'
+          exit 1
+
+      - name: Load only the reviewed public verification script
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/verify-private-source.py
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+          show-progress: false
+
+      - name: Issue a read-only token for the private repository
+        id: source
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        with:
+          app-id: '5991742'
+          private-key: ${{ secrets.ELMO_SOURCE_APP_PRIVATE_KEY }}
+          owner: chenjianyong000916-ctrl
+          repositories: jx-elmo-runtime-ci
+          permission-contents: read
+          skip-token-revoke: false
+
+      - name: Verify the private Git objects
+        env:
+          SOURCE_TOKEN: ${{ steps.source.outputs.token }}
+        run: python3 -I scripts/verify-private-source.py
