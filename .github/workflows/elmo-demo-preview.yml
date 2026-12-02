@@ -120,12 +120,55 @@ jobs:
 
       - name: Build only the web and migration images on this runner
         run: |
-          exec >/dev/null 2>&1
+          exec 3>&1 >/dev/null 2>&1
           umask 077
+          run_stage() {
+            local stage=$1 target=none log rc=0 class=OK label pattern
+            shift
+            case "$stage" in
+              config_generate|builder_create|builder_remove) ;;
+              bake) target=web,migrate ;;
+              *) return 64 ;;
+            esac
+
+            # A failed capture must still execute the original command once, in silence.
+            if ! { log=$(mktemp -- "$STATE/build-$stage.XXXXXXXX" 3>&-) && exec 4>"$log"; }; then
+              log=
+              exec 4>/dev/null
+            fi
+            "$@" >&4 2>&1 3>&- 4>&- || rc=$?
+            exec 4>&-
+
+            if (( rc != 0 )); then
+              class=UNCLASSIFIED
+              if [[ -n "$log" ]]; then
+                while IFS=' ' read -r label pattern; do
+                  if LC_ALL=C grep -aEiq -- "$pattern" "$log"; then
+                    class=$label
+                    break
+                  elif [[ $? != 1 ]]; then
+                    break
+                  fi
+                done 3>&- <<'BUILD_CLASSES'
+          NO_SPACE no space left on device
+          NODE_HEAP_OOM fatal error:.*javascript heap out of memory
+          OOM_KILLED out of memory: killed process [0-9]+([[:space:](]|$)|(^|[^[:alnum:]_])"?oomkilled"?[[:space:]]*:[[:space:]]*true([[:space:],}]|$)
+          FROZEN_LOCKFILE err_pnpm_(outdated_lockfile|lockfile_config_mismatch|frozen_lockfile_with_outdated_lockfile)([^[:alnum:]_]|$)
+          COREPACK_FAILURE corepack: (command )?not found|network access disabled by the environment; can't reach https?://
+          NATIVE_BINDING_MISSING cannot find native binding|cannot find module ['"]?@(rollup/rollup-|rolldown/binding-)[[:alnum:]_-]+
+          OFFLINE_PACKAGE_MISSING err_pnpm_no_offline_(tarball|meta)([^[:alnum:]_]|$)
+          BAKE_CONFIG_ERROR failed to (parse|read) (the )?bake (file|definition)
+          NAMED_CONTEXT_ERROR unknown named (build )?context|named (build )?context ['"]?[^[:space:]]+['"]? (was )?not found
+          BUILD_CLASSES
+              fi
+            fi
+            (printf 'stage=%s target=%s exit_code=%d class=%s\n' "$stage" "$target" "$rc" "$class" >&3) || :
+            return "$rc"
+          }
           # Derive the two original targets from the frozen PUBLIC Dockerfile.
           # Only public manifests enter the networked deps stage. All instructions
           # that execute after copying the private tree run without networking.
-          python3 -I - <<'PY'
+          run_stage config_generate python3 -I - <<'PY'
           import json, os
           from pathlib import Path
           state, work = Path(os.environ["STATE"]), Path(os.environ["WORK"])
@@ -144,11 +187,11 @@ jobs:
                      for name in ("web", "migrate")}
           (state / "bake.json").write_text(json.dumps({"target": targets}))
           PY
-          docker buildx create --driver docker-container --name "$COMPOSE_PROJECT_NAME-builder"
+          run_stage builder_create docker buildx create --driver docker-container --name "$COMPOSE_PROJECT_NAME-builder"
           cd "$RUNNER_TEMP/elmo-b1"
-          BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker buildx bake --builder "$COMPOSE_PROJECT_NAME-builder" \
+          BUILDX_NO_DEFAULT_ATTESTATIONS=1 run_stage bake docker buildx bake --builder "$COMPOSE_PROJECT_NAME-builder" \
             --file "$STATE/bake.json" --no-cache web migrate
-          docker buildx rm "$COMPOSE_PROJECT_NAME-builder"
+          run_stage builder_remove docker buildx rm "$COMPOSE_PROJECT_NAME-builder"
 
       - name: Generate disposable configuration on an internal network without Docker port publication
         run: |
