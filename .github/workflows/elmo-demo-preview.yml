@@ -249,14 +249,17 @@ jobs:
             (cd "$work" && docker compose down --volumes --remove-orphans) || true
           fi
 
-          docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" | xargs -r docker rm -f -v
-          docker volume ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" | xargs -r docker volume rm
-          docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" | xargs -r docker network rm
+          docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" | xargs -r docker rm -f -v || true
+          docker volume ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" | xargs -r docker volume rm || true
+          docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" | xargs -r docker network rm || true
 
           containers="$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
           volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
           networks="$(docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
-          test -z "$containers" && test -z "$volumes" && test -z "$networks"
-
           rm -rf "$RUNNER_TEMP/elmo-b1" "$RUNNER_TEMP/cloudflared-home" "$RUNNER_TEMP/cloudflared" "$RUNNER_TEMP/cloudflared.log" "$RUNNER_TEMP/cloudflared.pid"
-          echo "Temporary source, tunnel, containers, networks and volumes removed."
+
+          if [[ -n "$containers" || -n "$volumes" || -n "$networks" ]]; then
+            echo "::error::Temporary Docker resource cleanup could not be verified."
+            exit 1
+          fi
+          echo "Temporary source, tunnel, containers, networks and volumes removed and verified."
