@@ -1,0 +1,262 @@
+name: Elmo Temporary Read-only Demo Preview
+
+on:
+  workflow_dispatch:
+
+permissions: {}
+
+concurrency:
+  group: elmo-temporary-demo-preview
+  cancel-in-progress: false
+
+jobs:
+  preview:
+    if: github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 120
+    environment: private-source-readonly
+    permissions:
+      contents: read
+
+    env:
+      COMPOSE_FILE: e2e/.elmo/elmo.yaml:e2e/worker-override.yaml:e2e/modes.yaml:e2e/preview-override.yaml
+      COMPOSE_PROJECT_NAME: jx-elmo-demo-${{ github.run_id }}
+      DISABLE_TELEMETRY: "1"
+      CI: "true"
+
+    steps:
+      - name: Require the protected main entry point
+        run: |
+          set -euo pipefail
+          test "$GITHUB_REF" = "refs/heads/main"
+          test "$GITHUB_REF_PROTECTED" = "true"
+
+      - name: Checkout the public CI harness only
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
+        with:
+          ref: ${{ github.sha }}
+          persist-credentials: false
+          sparse-checkout: scripts/b1/
+          sparse-checkout-cone-mode: false
+          fetch-depth: 1
+
+      - name: Request one-repository read access
+        id: source
+        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc
+        with:
+          app-id: '5991742'
+          private-key: ${{ secrets.ELMO_SOURCE_APP_PRIVATE_KEY }}
+          owner: chenjianyong000916-ctrl
+          repositories: jx-elmo-runtime-ci
+          permission-contents: read
+          skip-token-revoke: true
+
+      - name: Fetch the exact approved private source commit
+        env:
+          SOURCE_TOKEN: ${{ steps.source.outputs.token }}
+        run: python3 -I scripts/b1/source.py fetch
+
+      - name: Revoke the installation token immediately
+        if: always() && steps.source.outputs.token != ''
+        env:
+          SOURCE_TOKEN: ${{ steps.source.outputs.token }}
+        run: python3 -I scripts/b1/source.py revoke
+
+      - name: Restore and verify the frozen source plus approved overlay
+        run: |
+          set -euo pipefail
+          python3 -I scripts/b1/source.py restore
+          test "$(git -C "$RUNNER_TEMP/elmo-b1/work" rev-parse HEAD)" = "1f6994348cb3a690b7441860d26f928bf781300c"
+
+      - name: Set up pnpm
+        uses: pnpm/action-setup@v6.1.1
+        with:
+          version: 12.18.0
+          run_install: false
+
+      - name: Set up Node.js
+        uses: actions/setup-node@v7
+        with:
+          node-version: "24"
+
+      - name: Install dependencies, build the CLI and install Chromium
+        working-directory: ${{ runner.temp }}/elmo-b1/work
+        run: |
+          set -euo pipefail
+          pnpm install --no-frozen-lockfile
+          pnpm -C apps/cli build
+          pnpm -C apps/web exec playwright install chromium
+
+      - name: Generate isolated demo configuration with placeholders only
+        working-directory: ${{ runner.temp }}/elmo-b1/work
+        run: |
+          set -euo pipefail
+          mkdir -p e2e/.elmo
+          (
+            cd e2e
+            npx tsx cli-driver.ts "$PWD/.elmo" "$RUNNER_TEMP/elmo-b1/work"
+          )
+          test -s e2e/.elmo/.env
+          sed -i -E '/^(ADMIN_API_KEYS|ONBOARDING_LLM_TARGET|TYPESAFE_API_KEY|SCRAPE_TARGETS|SENTRY_DSN|DISABLE_TELEMETRY|OPENAI_API_KEY|ANTHROPIC_API_KEY|DATAFORSEO_LOGIN|DATAFORSEO_PASSWORD)=/d' e2e/.elmo/.env
+          cat >> e2e/.elmo/.env <<'PATCH'
+          ADMIN_API_KEYS=test-api-key-e2e
+          ONBOARDING_LLM_TARGET=stub:stub
+          TYPESAFE_API_KEY=stub
+          SCRAPE_TARGETS=stub:stub
+          SENTRY_DSN=https://examplePublicKey@o0.ingest.sentry.io/0
+          DISABLE_TELEMETRY=1
+          PATCH
+
+      - name: Download and verify pinned Cloudflare tunnel binary
+        run: |
+          set -euo pipefail
+          bin="$RUNNER_TEMP/cloudflared"
+          curl -fsSL --retry 3 --retry-delay 2 \
+            https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-amd64 \
+            -o "$bin"
+          echo "56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf  $bin" | sha256sum --check
+          chmod 0755 "$bin"
+          "$bin" --version
+
+      - name: Start the temporary public tunnel and capture its URL
+        id: tunnel
+        run: |
+          set -euo pipefail
+          mkdir -p "$RUNNER_TEMP/cloudflared-home"
+          log="$RUNNER_TEMP/cloudflared.log"
+          HOME="$RUNNER_TEMP/cloudflared-home" nohup "$RUNNER_TEMP/cloudflared" tunnel \
+            --no-autoupdate --url http://127.0.0.1:1518 --output json > "$log" 2>&1 &
+          pid=$!
+          echo "$pid" > "$RUNNER_TEMP/cloudflared.pid"
+
+          url=""
+          for attempt in $(seq 1 90); do
+            url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" | head -n 1 || true)"
+            if [[ -n "$url" ]]; then
+              break
+            fi
+            if ! kill -0 "$pid" 2>/dev/null; then
+              tail -n 40 "$log" || true
+              exit 1
+            fi
+            sleep 2
+          done
+          test -n "$url"
+          echo "ELMO_PREVIEW_URL=$url" >> "$GITHUB_ENV"
+          echo "url=$url" >> "$GITHUB_OUTPUT"
+          {
+            echo "## Elmo temporary read-only Demo"
+            echo ""
+            echo "**Preview URL:** $url"
+            echo ""
+            echo "- Mode: native Elmo Demo, read-only"
+            echo "- Data: synthetic fixtures only"
+            echo "- Provider calls: disabled; stub configuration only"
+            echo "- Access: public to anyone with this URL"
+            echo "- Lifetime: 60 minutes after readiness; automatically terminated and cleaned up"
+          } >> "$GITHUB_STEP_SUMMARY"
+          echo "::notice title=Elmo Demo Preview::$url"
+
+      - name: Add a runtime-only Compose override for the public HTTPS origin
+        working-directory: ${{ runner.temp }}/elmo-b1/work
+        run: |
+          set -euo pipefail
+          test -n "$ELMO_PREVIEW_URL"
+          cat > e2e/preview-override.yaml <<'YAML'
+          services:
+            web-demo:
+              environment:
+                APP_URL: ${ELMO_PREVIEW_URL:?ELMO_PREVIEW_URL is required}
+                VITE_APP_URL: ${ELMO_PREVIEW_URL:?ELMO_PREVIEW_URL is required}
+          YAML
+          docker compose config --quiet
+
+      - name: Build the frozen Elmo web, migration and worker images
+        working-directory: ${{ runner.temp }}/elmo-b1/work
+        run: docker buildx bake -f e2e/docker-bake.hcl --progress=plain
+
+      - name: Start the isolated deployment modes; expose only Demo
+        working-directory: ${{ runner.temp }}/elmo-b1/work
+        run: |
+          set -euo pipefail
+          docker compose up -d --no-build web web-cloud web-whitelabel web-demo
+          bash e2e/wait-for-web.sh \
+            http://localhost:1515/ \
+            http://localhost:1516/ \
+            http://localhost:1517/ \
+            http://localhost:1518/
+
+      - name: Seed synthetic fixture data
+        working-directory: ${{ runner.temp }}/elmo-b1/work
+        run: |
+          set -euo pipefail
+          cd e2e
+          npx tsx seed.ts
+
+      - name: Bootstrap the local test user needed by the shared Demo account
+        working-directory: ${{ runner.temp }}/elmo-b1/work
+        run: pnpm -C e2e exec playwright test --project=local:setup --reporter=list
+
+      - name: Verify the public Demo login and read-only controls through the tunnel
+        working-directory: ${{ runner.temp }}/elmo-b1/work
+        run: |
+          set -euo pipefail
+          test -n "$ELMO_PREVIEW_URL"
+          BASE_URL="$ELMO_PREVIEW_URL" pnpm -C e2e exec playwright test --project=demo --reporter=list
+          curl -fsS --max-time 20 "$ELMO_PREVIEW_URL/" -o /dev/null
+
+      - name: Keep the preview available for 60 minutes
+        run: |
+          set -euo pipefail
+          url="$ELMO_PREVIEW_URL"
+          pid="$(cat "$RUNNER_TEMP/cloudflared.pid")"
+          failures=0
+          for minute in $(seq 1 60); do
+            if ! kill -0 "$pid" 2>/dev/null; then
+              echo "::error::Cloudflare tunnel process exited."
+              exit 1
+            fi
+            if curl -fsS --max-time 15 "$url/" -o /dev/null; then
+              failures=0
+            else
+              failures=$((failures + 1))
+              echo "::warning::Demo health check failed ($failures/3)."
+            fi
+            if (( failures >= 3 )); then
+              echo "::error::Demo endpoint failed three consecutive health checks."
+              exit 1
+            fi
+            echo "Demo preview health check $minute/60 passed."
+            sleep 60
+          done
+
+      - name: Stop tunnel and destroy all temporary containers, volumes and source files
+        if: always()
+        run: |
+          set +e
+          if [[ -f "$RUNNER_TEMP/cloudflared.pid" ]]; then
+            pid="$(cat "$RUNNER_TEMP/cloudflared.pid")"
+            kill -TERM "$pid" 2>/dev/null || true
+            for attempt in $(seq 1 10); do
+              kill -0 "$pid" 2>/dev/null || break
+              sleep 1
+            done
+            kill -KILL "$pid" 2>/dev/null || true
+          fi
+
+          work="$RUNNER_TEMP/elmo-b1/work"
+          if [[ -f "$work/e2e/.elmo/elmo.yaml" ]]; then
+            (cd "$work" && docker compose down --volumes --remove-orphans) || true
+          fi
+
+          docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" | xargs -r docker rm -f -v
+          docker volume ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" | xargs -r docker volume rm
+          docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" | xargs -r docker network rm
+
+          containers="$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
+          volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
+          networks="$(docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
+          test -z "$containers" && test -z "$volumes" && test -z "$networks"
+
+          rm -rf "$RUNNER_TEMP/elmo-b1" "$RUNNER_TEMP/cloudflared-home" "$RUNNER_TEMP/cloudflared" "$RUNNER_TEMP/cloudflared.log" "$RUNNER_TEMP/cloudflared.pid"
+          echo "Temporary source, tunnel, containers, networks and volumes removed."
