@@ -1,6 +1,11 @@
 name: Elmo Temporary Read-only Demo Preview
 
 on:
+  push:
+    branches:
+      - main
+    paths:
+      - .github/workflows/elmo-demo-preview.yml
   workflow_dispatch:
 
 permissions: {}
