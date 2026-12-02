@@ -168,9 +168,15 @@ jobs:
           # Release the origin port before Compose publishes the real Demo app.
           kill -TERM "$placeholder_pid" 2>/dev/null || true
           for attempt in $(seq 1 10); do
-            kill -0 "$placeholder_pid" 2>/dev/null || break
+            if ! ss -H -ltn 'sport = :1518' | grep -q .; then
+              break
+            fi
             sleep 1
           done
+          if ss -H -ltn 'sport = :1518' | grep -q .; then
+            echo "::error::Temporary origin did not release port 1518."
+            exit 1
+          fi
           kill -KILL "$placeholder_pid" 2>/dev/null || true
           rm -f "$RUNNER_TEMP/preview-placeholder.pid"
 
