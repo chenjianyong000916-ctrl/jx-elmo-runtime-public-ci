@@ -1,11 +1,6 @@
 name: Elmo Temporary Read-only Demo Preview
 
 on:
-  push:
-    branches:
-      - main
-    paths:
-      - .github/workflows/elmo-demo-preview.yml
   workflow_dispatch:
 
 permissions: {}
@@ -16,32 +11,51 @@ concurrency:
 
 jobs:
   preview:
-    if: github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci' && github.ref == 'refs/heads/main' && github.ref_protected
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     environment: private-source-readonly
     permissions:
       contents: read
-
+    defaults:
+      run:
+        shell: bash --noprofile --norc -euo pipefail {0}
     env:
-      COMPOSE_FILE: e2e/.elmo/elmo.yaml:e2e/worker-override.yaml:e2e/modes.yaml:e2e/preview-override.yaml
-      COMPOSE_PROJECT_NAME: jx-elmo-demo-${{ github.run_id }}
+      COMPOSE_FILE: e2e/.elmo/elmo.yaml:e2e/modes.yaml:e2e/preview-override.yaml
+      COMPOSE_PROJECT_NAME: jx-elmo-demo-${{ github.run_id }}-${{ github.run_attempt }}
       DISABLE_TELEMETRY: "1"
       CI: "true"
 
     steps:
-      - name: Require the protected main entry point
+      - name: Require a separately dispatched protected-main preview
+        env:
+          RUNNER_DEBUG_FLAG: ${{ runner.debug }}
+          CONFIGURED_DEBUG: ${{ vars.ACTIONS_STEP_DEBUG == 'true' || secrets.ACTIONS_STEP_DEBUG == 'true' || vars.ACTIONS_RUNNER_DEBUG == 'true' || secrets.ACTIONS_RUNNER_DEBUG == 'true' }}
         run: |
-          set -euo pipefail
-          test "$GITHUB_REF" = "refs/heads/main"
-          test "$GITHUB_REF_PROTECTED" = "true"
+          umask 077
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_REF_PROTECTED" = true
+          test "${RUNNER_DEBUG_FLAG:-0}" = 0
+          test "$CONFIGURED_DEBUG" = false
+          for debug_value in "${ACTIONS_STEP_DEBUG:-false}" "${ACTIONS_RUNNER_DEBUG:-false}"; do
+            [[ "${debug_value,,}" == false || "$debug_value" == 0 ]]
+          done
+          state="$RUNNER_TEMP/elmo-preview"
+          mkdir -m 700 "$state"
+          mkdir -m 700 "$state/tmp"
+          python3 -c 'import time; print(time.monotonic())' > "$state/start"
+          echo "STATE=$state" >> "$GITHUB_ENV"
+          echo "WORK=$RUNNER_TEMP/elmo-b1/work" >> "$GITHUB_ENV"
+          echo "TMPDIR=$state/tmp" >> "$GITHUB_ENV"
+          echo "TSX_DISABLE_CACHE=1" >> "$GITHUB_ENV"
 
-      - name: Checkout the public CI harness only
+      - name: Checkout only the public source verifier
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
           ref: ${{ github.sha }}
           persist-credentials: false
-          sparse-checkout: scripts/b1/
+          sparse-checkout: /scripts/b1/source.py
           sparse-checkout-cone-mode: false
           fetch-depth: 1
 
@@ -56,254 +70,799 @@ jobs:
           permission-contents: read
           skip-token-revoke: true
 
-      - name: Fetch the exact approved private source commit
+      - name: Fetch the pinned archive
         env:
           SOURCE_TOKEN: ${{ steps.source.outputs.token }}
-        run: python3 -I scripts/b1/source.py fetch
+        run: python3 -I scripts/b1/source.py fetch >/dev/null 2>&1
 
-      - name: Revoke the installation token immediately
+      - name: Require confirmed installation-token revocation
         if: always() && steps.source.outputs.token != ''
         env:
           SOURCE_TOKEN: ${{ steps.source.outputs.token }}
-        run: python3 -I scripts/b1/source.py revoke
+        run: python3 -I scripts/b1/source.py revoke >/dev/null 2>&1
 
-      - name: Restore and verify the frozen source plus approved overlay
+      - name: Verify the public commit and approved private overlay
         run: |
-          set -euo pipefail
+          exec >/dev/null 2>&1
+          umask 077
           python3 -I scripts/b1/source.py restore
-          test "$(git -C "$RUNNER_TEMP/elmo-b1/work" rev-parse HEAD)" = "1f6994348cb3a690b7441860d26f928bf781300c"
+          test "$(git -C "$WORK" rev-parse HEAD)" = 1f6994348cb3a690b7441860d26f928bf781300c
+          test "$(git -C "$RUNNER_TEMP/elmo-b1/public-install" rev-parse HEAD)" = "$(git -C "$WORK" rev-parse HEAD)"
 
-      - name: Set up pnpm
-        uses: pnpm/action-setup@v6.1.1
-        with:
-          version: 12.18.0
-          run_install: false
-
-      - name: Set up Node.js
-        uses: actions/setup-node@v7
-        with:
-          node-version: "24"
-
-      - name: Install dependencies, build the CLI and install Chromium
-        working-directory: ${{ runner.temp }}/elmo-b1/work
+      - name: Install frozen dependencies and Chromium with only the pristine public tree mounted
         run: |
-          set -euo pipefail
-          pnpm install --no-frozen-lockfile
-          pnpm -C apps/cli build
-          pnpm -C apps/web exec playwright install chromium
+          exec >/dev/null 2>&1
+          umask 077
+          public="$RUNNER_TEMP/elmo-b1/public-install"
+          mkdir "$STATE/tools"
+          # The mount destination matches the later host path for pnpm's BIN wrappers.
+          # Only the pristine worktree and the empty tools directory enter this container.
+          docker run --rm --name "$COMPOSE_PROJECT_NAME-install" --label "preview.run=$COMPOSE_PROJECT_NAME" \
+            --user "$(id -u):$(id -g)" --cap-drop ALL --security-opt no-new-privileges \
+            -v "$public:$WORK" -v "$STATE/tools:/tools" -w "$WORK" \
+            -e HOME=/tmp -e CI=true -e PLAYWRIGHT_BROWSERS_PATH=/tools/browsers \
+            node:24.14.1-bookworm bash -euo pipefail -c '
+              cp /usr/local/bin/node /tools/node
+              npm install --prefix /tools --ignore-scripts --no-audit --no-fund pnpm@12.18.0
+              pm=/tools/node_modules/.bin/pnpm
+              test "$(node -v)" = v24.14.1
+              test "$("$pm" --version)" = 12.18.0
+              "$pm" --filter "e2e..." --filter "@elmohq/cli..." install --frozen-lockfile --ignore-scripts --store-dir=/tmp/preview-store
+              node e2e/node_modules/@playwright/test/cli.js install chromium'
+          while IFS= read -r -d '' modules; do
+            target="$WORK/${modules#"$public/"}"
+            test ! -e "$target"
+            mv -- "$modules" "$target"
+          done < <(find "$public" -type d -name node_modules -prune -print0)
+          test -f "$WORK/e2e/node_modules/@playwright/test/cli.js"
+          echo "$STATE/tools" >> "$GITHUB_PATH"
+          echo "PLAYWRIGHT_BROWSERS_PATH=$STATE/tools/browsers" >> "$GITHUB_ENV"
 
-      - name: Generate isolated demo configuration with placeholders only
-        working-directory: ${{ runner.temp }}/elmo-b1/work
+      - name: Build only the web and migration images on this runner
         run: |
-          set -euo pipefail
-          mkdir -p e2e/.elmo
-          (
-            cd e2e
-            npx tsx cli-driver.ts "$PWD/.elmo" "$RUNNER_TEMP/elmo-b1/work"
-          )
-          test -s e2e/.elmo/.env
-          sed -i -E '/^(ADMIN_API_KEYS|ONBOARDING_LLM_TARGET|TYPESAFE_API_KEY|SCRAPE_TARGETS|SENTRY_DSN|DISABLE_TELEMETRY|OPENAI_API_KEY|ANTHROPIC_API_KEY|DATAFORSEO_LOGIN|DATAFORSEO_PASSWORD)=/d' e2e/.elmo/.env
-          cat >> e2e/.elmo/.env <<'PATCH'
-          ADMIN_API_KEYS=test-api-key-e2e
-          ONBOARDING_LLM_TARGET=stub:stub
-          TYPESAFE_API_KEY=stub
-          SCRAPE_TARGETS=stub:stub
-          SENTRY_DSN=https://examplePublicKey@o0.ingest.sentry.io/0
-          DISABLE_TELEMETRY=1
-          PATCH
+          exec >/dev/null 2>&1
+          umask 077
+          # Derive the two original targets from the frozen PUBLIC Dockerfile.
+          # Only public manifests enter the networked deps stage. All instructions
+          # that execute after copying the private tree run without networking.
+          python3 -I - <<'PY'
+          import json, os
+          from pathlib import Path
+          state, work = Path(os.environ["STATE"]), Path(os.environ["WORK"])
+          public = work.parent / "public-install"
+          base, builder = (public / "docker/Dockerfile").read_text().split("FROM base AS builder\n")
+          assert base.count("RUN pnpm install --frozen-lockfile\n") == 1
+          base = base.replace("\nCOPY ", "\nCOPY --from=pristine ")
+          base = base.replace("RUN pnpm install --frozen-lockfile\n",
+                              "RUN pnpm install --frozen-lockfile --ignore-scripts\n")
+          # The installed store and Corepack binary remain available to offline deploy.
+          instructions = base + "FROM deps AS builder\nENV npm_config_offline=true COREPACK_ENABLE_NETWORK=0\n" + builder.replace("\nRUN ", "\nRUN --network=none ")
+          project = os.environ["COMPOSE_PROJECT_NAME"]
+          targets = {name: {"context": str(work), "contexts": {"pristine": str(public)},
+                            "dockerfile-inline": instructions, "target": name,
+                            "tags": [f"{project}-{name}:local"], "output": ["type=docker"]}
+                     for name in ("web", "migrate")}
+          (state / "bake.json").write_text(json.dumps({"target": targets}))
+          PY
+          docker buildx create --driver docker-container --name "$COMPOSE_PROJECT_NAME-builder"
+          cd "$RUNNER_TEMP/elmo-b1"
+          BUILDX_NO_DEFAULT_ATTESTATIONS=1 docker buildx bake --builder "$COMPOSE_PROJECT_NAME-builder" \
+            --file "$STATE/bake.json" --no-cache web migrate
+          docker buildx rm "$COMPOSE_PROJECT_NAME-builder"
 
-      - name: Download and verify pinned Cloudflare tunnel binary
+      - name: Generate disposable configuration on an internal network without Docker port publication
         run: |
-          set -euo pipefail
-          bin="$RUNNER_TEMP/cloudflared"
-          curl -fsSL --retry 3 --retry-delay 2 \
-            https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-amd64 \
-            -o "$bin"
-          echo "56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf  $bin" | sha256sum --check
-          chmod 0755 "$bin"
-          "$bin" --version
-
-      - name: Start a temporary origin and create the Cloudflare Quick Tunnel
-        id: tunnel
-        run: |
-          set -euo pipefail
-          mkdir -p "$RUNNER_TEMP/cloudflared-home" "$RUNNER_TEMP/preview-placeholder"
-          log="$RUNNER_TEMP/cloudflared.log"
-
-          # Quick Tunnel expects a local HTTP origin. Serve an empty directory
-          # until the real Demo container replaces this temporary listener.
-          cd "$RUNNER_TEMP/preview-placeholder"
-          nohup python3 -m http.server 1518 --bind 127.0.0.1 > "$RUNNER_TEMP/preview-placeholder.log" 2>&1 &
-          placeholder_pid=$!
-          echo "$placeholder_pid" > "$RUNNER_TEMP/preview-placeholder.pid"
-          for attempt in $(seq 1 30); do
-            if curl -fsS --max-time 2 http://127.0.0.1:1518/ -o /dev/null; then
-              break
-            fi
-            sleep 1
-          done
-          curl -fsS --max-time 2 http://127.0.0.1:1518/ -o /dev/null
-
-          HOME="$RUNNER_TEMP/cloudflared-home" nohup "$RUNNER_TEMP/cloudflared" tunnel \
-            --no-autoupdate --url http://127.0.0.1:1518 --output json > "$log" 2>&1 &
-          pid=$!
-          echo "$pid" > "$RUNNER_TEMP/cloudflared.pid"
-
-          url=""
-          for attempt in $(seq 1 90); do
-            url="$(grep -Eo 'https://[a-z0-9-]+\.trycloudflare\.com' "$log" | head -n 1 || true)"
-            if [[ -n "$url" ]]; then
-              break
-            fi
-            if ! kill -0 "$pid" 2>/dev/null; then
-              tail -n 40 "$log" || true
-              exit 1
-            fi
-            sleep 2
-          done
-          test -n "$url"
-          echo "ELMO_PREVIEW_URL=$url" >> "$GITHUB_ENV"
-          echo "url=$url" >> "$GITHUB_OUTPUT"
-
-          # Release the origin port before Compose publishes the real Demo app.
-          kill -TERM "$placeholder_pid" 2>/dev/null || true
-          for attempt in $(seq 1 10); do
-            if ! ss -H -ltn 'sport = :1518' | grep -q .; then
-              break
-            fi
-            sleep 1
-          done
-          if ss -H -ltn 'sport = :1518' | grep -q .; then
-            echo "::error::Temporary origin did not release port 1518."
-            exit 1
-          fi
-          kill -KILL "$placeholder_pid" 2>/dev/null || true
-          rm -f "$RUNNER_TEMP/preview-placeholder.pid"
-
-      - name: Add a runtime-only Compose override for the public HTTPS origin
-        working-directory: ${{ runner.temp }}/elmo-b1/work
-        run: |
-          set -euo pipefail
-          test -n "$ELMO_PREVIEW_URL"
+          exec >/dev/null 2>&1
+          umask 077
+          cd "$WORK"
+          # Run the original CLI wizard offline. Its dev paths must refer to this worktree.
+          sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
+            env -i PATH="$STATE/tools:/usr/bin:/bin" HOME="$STATE" TMPDIR="$STATE/tmp" TSX_DISABLE_CACHE=1 WORK="$WORK" CI=true DISABLE_TELEMETRY=1 \
+            bash -euc 'cd "$WORK/apps/cli"; node scripts/build.mjs; cd "$WORK/e2e"; mkdir -p .elmo;
+            node node_modules/tsx/dist/cli.mjs cli-driver.ts "$PWD/.elmo" "$WORK"'
+          # Retain only the two newly generated cryptographic values. All other
+          # configuration is made here, including the disposable database address.
+          python3 -I - <<'PY'
+          from pathlib import Path
+          p = Path("e2e/.elmo/.env")
+          values = dict(line.split("=", 1) for line in p.read_text().splitlines()
+                        if "=" in line and not line.startswith("#"))
+          keep = {key: values[key] for key in ("BETTER_AUTH_SECRET", "ELMO_ENCRYPTION_KEY")}
+          assert all(len(v) >= 32 for v in keep.values())
+          keep.update(DATABASE_URL="postgres://postgres:postgres@postgres:5432/elmo",
+                      DEPLOYMENT_MODE="local", APP_URL="http://localhost:1515", VITE_APP_URL="http://localhost:1515",
+                      ADMIN_API_KEYS="test-api-key-e2e", SCRAPE_TARGETS="stub:stub",
+                      ONBOARDING_LLM_TARGET="stub:stub", TYPESAFE_API_KEY="stub", DISABLE_TELEMETRY="1")
+          p.write_text("".join(f"{k}={v}\n" for k, v in keep.items()))
+          PY
           cat > e2e/preview-override.yaml <<'YAML'
+          networks:
+            default:
+              internal: true
           services:
+            postgres:
+              ports: !reset []
+            web:
+              image: ${COMPOSE_PROJECT_NAME}-web:local
+              ports: !reset []
             web-demo:
+              image: ${COMPOSE_PROJECT_NAME}-web:local
+              ports: !reset []
               environment:
-                APP_URL: ${ELMO_PREVIEW_URL:?ELMO_PREVIEW_URL is required}
-                VITE_APP_URL: ${ELMO_PREVIEW_URL:?ELMO_PREVIEW_URL is required}
+                APP_URL: ${PREVIEW_ORIGIN:-http://localhost:1518}
+                VITE_APP_URL: ${PREVIEW_ORIGIN:-http://localhost:1518}
+                ADMIN_API_KEYS: ${PREVIEW_ADMIN_KEY-test-api-key-e2e}
+            db-migrate:
+              image: ${COMPOSE_PROJECT_NAME}-migrate:local
+            db-migrate-cloud:
+              image: ${COMPOSE_PROJECT_NAME}-migrate:local
+            db-migrate-whitelabel:
+              image: ${COMPOSE_PROJECT_NAME}-migrate:local
+            web-cloud:
+              profiles: [unused]
+              ports: !reset []
+            web-whitelabel:
+              profiles: [unused]
+              ports: !reset []
+            worker:
+              profiles: [unused]
           YAML
           docker compose config --quiet
+          docker compose up -d --no-build web web-demo db-migrate-cloud db-migrate-whitelabel
 
-      - name: Build the frozen Elmo web, migration and worker images
-        working-directory: ${{ runner.temp }}/elmo-b1/work
-        run: docker buildx bake -f e2e/docker-bake.hcl --progress=plain
-
-      - name: Start the isolated deployment modes; expose only Demo
-        working-directory: ${{ runner.temp }}/elmo-b1/work
+      - name: Inspect actual containers and prepare loopback-only access for the original fixtures
         run: |
-          set -euo pipefail
-          docker compose up -d --no-build web web-cloud web-whitelabel web-demo
-          bash e2e/wait-for-web.sh \
-            http://localhost:1515/ \
-            http://localhost:1516/ \
-            http://localhost:1517/ \
-            http://localhost:1518/
-
-      - name: Seed synthetic fixture data
-        working-directory: ${{ runner.temp }}/elmo-b1/work
-        run: |
-          set -euo pipefail
-          cd e2e
-          npx tsx seed.ts
-
-      - name: Bootstrap the local test user needed by the shared Demo account
-        working-directory: ${{ runner.temp }}/elmo-b1/work
-        run: pnpm -C e2e exec playwright test --project=local:setup --reporter=list
-
-      - name: Verify the public Demo login and read-only controls through the tunnel
-        working-directory: ${{ runner.temp }}/elmo-b1/work
-        run: |
-          set -euo pipefail
-          test -n "$ELMO_PREVIEW_URL"
-          BASE_URL="$ELMO_PREVIEW_URL" pnpm -C e2e exec playwright test --project=demo --reporter=list
-          curl -fsS --max-time 20 "$ELMO_PREVIEW_URL/" -o /dev/null
-
-      - name: Publish the verified preview URL
-        run: |
-          set -euo pipefail
-          {
-            echo "## Elmo temporary read-only Demo"
-            echo ""
-            echo "**Preview URL:** $ELMO_PREVIEW_URL"
-            echo ""
-            echo "- Mode: native Elmo Demo, read-only"
-            echo "- Data: synthetic fixtures only"
-            echo "- Provider calls: disabled; stub configuration only"
-            echo "- Access: public to anyone with this URL"
-            echo "- Lifetime: 60 minutes from this point; automatically terminated and cleaned up"
-          } >> "$GITHUB_STEP_SUMMARY"
-          echo "::notice title=Elmo Demo Preview::$ELMO_PREVIEW_URL"
-
-      - name: Keep the preview available for 60 minutes
-        run: |
-          set -euo pipefail
-          url="$ELMO_PREVIEW_URL"
-          pid="$(cat "$RUNNER_TEMP/cloudflared.pid")"
-          failures=0
-          for minute in $(seq 1 60); do
-            if ! kill -0 "$pid" 2>/dev/null; then
-              echo "::error::Cloudflare tunnel process exited."
-              exit 1
-            fi
-            if curl -fsS --max-time 15 "$url/" -o /dev/null; then
-              failures=0
-            else
-              failures=$((failures + 1))
-              echo "::warning::Demo health check failed ($failures/3)."
-            fi
-            if (( failures >= 3 )); then
-              echo "::error::Demo endpoint failed three consecutive health checks."
-              exit 1
-            fi
-            echo "Demo preview health check $minute/60 passed."
-            sleep 60
+          exec >/dev/null 2>&1
+          umask 077
+          cd "$WORK"
+          cat > "$STATE/inventory.py" <<'PY'
+          import ipaddress, json, os, subprocess, sys, time
+          from pathlib import Path
+          state = Path(os.environ["STATE"])
+          project = os.environ["COMPOSE_PROJECT_NAME"]
+          network = project + "_default"
+          def docker(*args):
+              return subprocess.check_output(["docker", *args], text=True)
+          ids = docker("ps", "-aq", "--filter", "label=com.docker.compose.project=" + project).split()
+          net, = json.loads(docker("network", "inspect", network))
+          assert net["Internal"] and net["Driver"] == "bridge"
+          active = {"postgres": (5432, 5432), "web-demo": (1518, 3000)}
+          if sys.argv[1] == "local":
+              active["web"] = (1515, 3000)
+          init = {"db-migrate", "mode-databases", "db-migrate-cloud", "db-migrate-whitelabel"}
+          for _ in range(90):
+              rows = json.loads(docker("inspect", *ids))
+              by_name = {row["Config"]["Labels"]["com.docker.compose.service"]: row for row in rows}
+              assert len(rows) == len(by_name) and set(by_name) == set(active) | init
+              if all(by_name[k]["State"]["Status"] == "exited" for k in init):
+                  break
+              time.sleep(2)
+          assert all(by_name[k]["State"]["Status"] == "exited" and by_name[k]["State"]["ExitCode"] == 0 for k in init)
+          addresses = {}
+          for name, row in by_name.items():
+              host, netinfo = row["HostConfig"], row["NetworkSettings"]
+              assert not host["PublishAllPorts"] and not any((host["PortBindings"] or {}).values())
+              assert not any((netinfo["Ports"] or {}).values()) and host["NetworkMode"] == network
+              if name not in active:
+                  continue
+              assert row["State"]["Running"] and set(netinfo["Networks"]) == {network}
+              address = str(ipaddress.IPv4Address(netinfo["Networks"][network]["IPAddress"]))
+              port, inside = active[name]
+              addresses[port] = [address, inside]
+              if name.startswith("web"):
+                  env = dict(v.split("=", 1) for v in row["Config"]["Env"])
+                  assert env["DEPLOYMENT_MODE"] == ("demo" if name == "web-demo" else "local")
+                  assert env["SCRAPE_TARGETS"] == env["ONBOARDING_LLM_TARGET"] == "stub:stub"
+                  assert env["TYPESAFE_API_KEY"] == "stub" and env["DISABLE_TELEMETRY"] == "1"
+                  assert not any(env.get(k) for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "MISTRAL_API_KEY",
+                                 "OPENROUTER_API_KEY", "DATAFORSEO_LOGIN", "DATAFORSEO_PASSWORD", "SENTRY_DSN"))
+                  if sys.argv[1] == "public":
+                      assert not env["ADMIN_API_KEYS"] and env["APP_URL"] == env["VITE_APP_URL"] == (state / "url").read_text()
+          tmp = state / "addresses.new"
+          tmp.write_text(json.dumps(addresses))
+          tmp.replace(state / "addresses")
+          PY
+          python3 -I "$STATE/inventory.py" local
+          # The internal Docker bridge is reachable by the runner. The stock seed
+          # and specs hard-code localhost ports; only these runner relays bind them.
+          cat > "$STATE/relay.py" <<'PY'
+          import asyncio, json, os
+          from pathlib import Path
+          addresses = Path(os.environ["STATE"]) / "addresses"
+          async def relay(reader, writer):
+              target = None
+              try:
+                  port = str(writer.get_extra_info("sockname")[1])
+                  host, number = json.loads(addresses.read_text())[port]
+                  remote, target = await asyncio.open_connection(host, number)
+                  async def copy(src, dst):
+                      while chunk := await src.read(65536):
+                          dst.write(chunk)
+                          await dst.drain()
+                      if dst.can_write_eof():
+                          dst.write_eof()
+                  await asyncio.gather(copy(reader, target), copy(remote, writer))
+              except (KeyError, OSError, ConnectionError):
+                  pass
+              finally:
+                  writer.close()
+                  if target:
+                      target.close()
+          async def main():
+              servers = [await asyncio.start_server(relay, "127.0.0.1", port) for port in (5432, 1515, 1518)]
+              (addresses.parent / "relay-ready").touch()
+              await asyncio.gather(*(s.serve_forever() for s in servers))
+          asyncio.run(main())
+          PY
+          cat > "$STATE/spawn.py" <<'PY'
+          import json, os, subprocess, sys
+          from pathlib import Path
+          state = Path(os.environ["STATE"])
+          name = sys.argv[1]
+          with (state / (name + ".log")).open("xb") as log:
+              p = subprocess.Popen(sys.argv[2:], stdin=subprocess.DEVNULL, stdout=log, stderr=log, start_new_session=True)
+              ticks = Path(f"/proc/{p.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
+              (state / (name + ".pid")).write_text(json.dumps([p.pid, ticks]))
+          PY
+          python3 -I "$STATE/spawn.py" relay python3 -I "$STATE/relay.py"
+          for i in {1..10}; do [[ -f "$STATE/relay-ready" ]] && break; sleep 1; done
+          test -f "$STATE/relay-ready"
+          for port in 1515 1518; do
+            curl -fsS --retry 45 --retry-all-errors --retry-delay 2 --max-time 4 \
+              "http://127.0.0.1:$port/api/health" | jq -e '.status == "ok"'
           done
 
-      - name: Stop tunnel and destroy all temporary containers, volumes and source files
+      - name: Seed all three synthetic databases and run local setup plus the exact 17 Demo cases
+        run: |
+          exec >/dev/null 2>&1
+          umask 077
+          cd "$WORK"
+          export CLUSTER_ID
+          CLUSTER_ID="$(docker compose exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U postgres -d elmo -c 'select system_identifier from pg_control_system()')"
+          [[ "$CLUSTER_ID" =~ ^[0-9]+$ ]]
+          export NODE_OPTIONS=--dns-result-order=ipv4first
+          export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/elmo
+          cd "$WORK/e2e"
+          # Prove the fixture's hard-coded localhost addresses lead to THIS fresh
+          # cluster and all three migrated databases before the destructive seeder.
+          node --input-type=module - <<'JS'
+          import pg from 'pg';
+          import assert from 'node:assert/strict';
+          for (const database of ['elmo','elmo_cloud','elmo_whitelabel']) {
+            const db = new pg.Client({host:'localhost',port:5432,user:'postgres',password:'postgres',database});
+            await db.connect();
+            try {
+              const {rows:[row]} = await db.query("select current_database() as db, system_identifier::text as id, to_regclass('public.brands') is not null as migrated from pg_control_system()");
+              assert.deepEqual(row, {db:database,id:process.env.CLUSTER_ID,migrated:true});
+            } finally { await db.end(); }
+          }
+          JS
+          env -u DATABASE_URL node node_modules/tsx/dist/cli.mjs seed.ts
+          cd "$WORK"
+          for db in elmo elmo_cloud elmo_whitelabel; do
+            test "$(docker compose exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U postgres -d "$db" \
+              -c "select (exists(select 1 from brands where id='default') and exists(select 1 from prompts where brand_id='default'))::int")" = 1
+          done
+          cd "$WORK/e2e"
+          cat > preview.config.ts <<'TS'
+          import config from "./playwright.config";
+          export default { ...config, retries: 0, reporter: "json",
+            use: { ...config.use, trace: "off", screenshot: "off", video: "off",
+              launchOptions: { args: ["--disable-background-networking", "--host-resolver-rules=MAP * ~NOTFOUND, EXCLUDE localhost"] } } };
+          TS
+          cat > "$STATE/count.py" <<'PY'
+          import collections, json, sys
+          report = json.load(sys.stdin)
+          expected = {"local:setup": 1} if sys.argv[1] == "local" else {"demo:setup": 1, "demo": 17}
+          counts = collections.Counter()
+          def check(suite):
+              for spec in suite.get("specs", []):
+                  for test in spec["tests"]:
+                      assert [r["status"] for r in test["results"]] == ["passed"]
+                      counts[test["projectName"]] += 1
+              for child in suite.get("suites", []):
+                  check(child)
+          check(report)
+          assert not report["errors"] and counts == expected
+          PY
+          node node_modules/@playwright/test/cli.js test -c preview.config.ts --project=local:setup \
+            | python3 -I "$STATE/count.py" local
+          node node_modules/@playwright/test/cli.js test -c preview.config.ts --project=demo \
+            tests/demo/demo-deployment.spec.ts | python3 -I "$STATE/count.py" demo
+          cd "$WORK"
+          # Only the public Demo identity will be allowed to sign in. Remove the
+          # global admin grant the upstream test setup gave it and its old sessions.
+          docker compose exec -T postgres psql -Xq -v ON_ERROR_STOP=1 -U postgres -d elmo <<'SQL'
+          BEGIN;
+          UPDATE "user" SET role='user', has_report_generator_access=false WHERE email='demo@elmohq.com';
+          UPDATE member SET role='member' WHERE user_id IN (SELECT id FROM "user" WHERE email='demo@elmohq.com');
+          DELETE FROM session WHERE user_id IN (SELECT id FROM "user" WHERE email='demo@elmohq.com');
+          COMMIT;
+          SQL
+          test "$(docker compose exec -T postgres psql -XAt -U postgres -d elmo -c \
+            "select count(*) from \"user\" u join member m on m.user_id=u.id where u.email='demo@elmohq.com'
+             and u.role='user' and not u.has_report_generator_access and m.organization_id='default' and m.role='member'
+             and not exists (select 1 from member x where x.user_id=u.id and x.role<>'member')")" = 1
+
+      - name: Record the synthetic visitor's read routes and browser assets before starting a tunnel
+        run: |
+          exec >/dev/null 2>&1
+          umask 077
+          cd "$WORK"
+          docker compose exec -T web-demo node --input-type=module - > "$STATE/assets" <<'JS'
+          import fs from 'node:fs';
+          import path from 'node:path';
+          const root = '/app/.output/public', assets = [];
+          function visit(relative) {
+            for (const item of fs.readdirSync(path.join(root, relative), {withFileTypes: true})) {
+              const file = path.posix.join(relative, item.name);
+              if (item.isDirectory()) { visit(file); continue; }
+              if (!item.isFile() || !/^(assets\/|_build\/assets\/|icons\/)[\w.$/-]+\.(js|css|woff2?|ttf|png|svg|ico|webp|jpe?g|avif)$/i.test(file)) continue;
+              if (/\.(js|css)$/i.test(file) && /[#@]\s*sourceMappingURL\s*=\s*data:/i.test(fs.readFileSync(path.join(root,file),'utf8')))
+                throw Error('inline source map');
+              assets.push('/'+file);
+            }
+          }
+          visit('');
+          if (!assets.some(p => p.endsWith('.js')) || !assets.some(p => p.endsWith('.css'))) process.exit(1);
+          console.log(JSON.stringify(assets));
+          JS
+          cat > "$WORK/e2e/preview-browser.cjs" <<'JS'
+          const {chromium} = require('@playwright/test');
+          const assert = require('node:assert/strict');
+          const fs = require('node:fs');
+          const dir = process.env.STATE, learn = process.argv[2] === 'learn';
+          const origin = learn ? 'http://localhost:1518' : fs.readFileSync(dir+'/url','utf8');
+          const proof = learn ? null : fs.readFileSync(dir+'/proof','utf8');
+          const base = '/app/org/default/brand/default';
+          async function main() {
+            const browser = await chromium.launch({args: ['--disable-background-networking']});
+            try {
+              const context = await browser.newContext({serviceWorkers: 'block'});
+              const reads = new Set();
+              const scripts = new Set();
+              await context.route('**/*', route => {
+                const req = route.request();
+                if (new URL(req.url()).origin !== origin) return route.abort();
+                return proof ? route.continue({headers:{...req.headers(), 'x-preview-verify':proof}}) : route.continue();
+              });
+              const page = await context.newPage();
+              page.on('response', response => {
+                const u = new URL(response.url());
+                if (u.origin === origin && response.ok() && response.request().method() === 'GET' &&
+                    /^\/_serverFn\/[\w-]+$/.test(u.pathname)) reads.add(u.pathname);
+                if (u.origin === origin && response.ok() && u.pathname.endsWith('.js')) scripts.add(u.pathname.replace(/%24/gi,'$'));
+              });
+              await page.goto(origin+'/auth/login');
+              await page.waitForURL(u => u.origin === origin && u.pathname.startsWith('/app'));
+              const session = await page.evaluate(async () => (await fetch('/api/auth/get-session')).json());
+              assert.equal(session?.user?.email, 'demo@elmohq.com');
+              assert.equal(session.user.role, 'user');
+              await page.goto(origin+base);
+              await page.getByText('Demo',{exact:true}).first().waitFor();
+              // Exercise client navigation as well as direct SSR entry to a seeded brand.
+              const detail = 'prompts/00000000-0000-4000-8000-000000000001';
+              for (const segment of learn ? ['visibility','responses','citations','prompts',detail,'share-of-voice','sentiment','opportunities','query-fan-out'] : ['prompts','responses',detail]) {
+                const target = base+'/'+segment;
+                const destination = segment === 'prompts' ? base+'/visibility' : target;
+                const link = page.locator('a[href="'+target+'"]').first();
+                if (await link.isVisible()) await link.click(); else await page.goto(origin+target);
+                await page.waitForURL(u => u.origin === origin && u.pathname.replace(/\/$/,'') === destination);
+                await page.getByText('Demo',{exact:true}).first().waitFor();
+                if (destination === base+'/visibility') await page.getByRole('heading',{name:'Visibility',exact:true}).first().waitFor();
+                if (segment === 'responses') await page.locator('pre').filter({hasText:/Several platforms offer AI visibility tracking/}).first().waitFor();
+                if (segment === detail) {
+                  await page.getByRole('heading',{level:1, exact:true, name:'What is the best AI monitoring tool for tracking brand visibility?'}).waitFor();
+                }
+                await page.waitForLoadState('networkidle');
+              }
+              if (learn) {
+                assert(reads.size > 0 && scripts.size > 0);
+                fs.writeFileSync(dir+'/reads', JSON.stringify([...reads]));
+                fs.writeFileSync(dir+'/scripts', JSON.stringify([...scripts]));
+              }
+            } finally { await browser.close(); }
+          }
+          main().catch(() => { process.exitCode=1; });
+          JS
+          node "$WORK/e2e/preview-browser.cjs" learn
+          # Remove the write-capable setup web service before obtaining the public hostname.
+          docker compose rm -s -f web
+
+      - name: Start a closed gateway and obtain an unpublished HTTPS hostname
+        run: |
+          exec >/dev/null 2>&1
+          umask 077
+          cd "$STATE"
+          curl -fsSL --retry 3 --max-time 90 \
+            https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-amd64 -o cloudflared
+          echo '56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf  cloudflared' | sha256sum --check --status
+          chmod 0700 cloudflared
+          python3 -I -c 'import secrets; from pathlib import Path; Path("proof").write_text(secrets.token_hex(32))'
+          mkdir tunnel-home
+          cat > gate.py <<'PY'
+          import hmac, http.client, json, math, os, re, time
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+          from urllib.parse import urljoin, urlsplit
+          state = Path(os.environ["STATE"])
+          assets = set(json.loads((state / "assets").read_text()))
+          scripts = set(json.loads((state / "scripts").read_text()))
+          assets = {path for path in assets if not path.endswith(".js") or path in scripts}
+          reads = set(json.loads((state / "reads").read_text()))
+          proof = (state / "proof").read_text()
+          pages = {"/", "/app", "/auth/login", "/auth/register", "/api/health", "/api/manifest", "/api/auth/get-session"}
+          brand = r"/app/org/[A-Za-z0-9_-]+/brand/[A-Za-z0-9_-]+"
+          tab = r"visibility|responses|citations|prompts|share-of-voice|sentiment|opportunities|query-fan-out"
+          prompt = r"prompts/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+          browse = re.compile(rf"(?:{brand}(?:/(?:{tab}|{prompt}))?|/app/org/[A-Za-z0-9_-]+)")
+          login = "/api/auth/sign-in/email"
+          def route(method, path):
+              if not re.fullmatch(r"/[A-Za-z0-9_.$/-]*", path) or "//" in path or any(x.startswith(".") for x in path.split("/")):
+                  return None
+              if method == "POST":
+                  return "login" if path == login else None
+              if method not in ("GET", "HEAD"):
+                  return None
+              if path in assets:
+                  return "asset"
+              if path in reads or (path.rstrip("/") or "/") in pages:
+                  return "app"
+              if browse.fullmatch(path.rstrip("/")) and not {"new","edit","settings","admin"}.intersection(path.lower().split("/")):
+                  return "app"
+              return None
+          def phase(presented):
+              try:
+                  host = urlsplit((state / "url").read_text()).hostname
+                  if not host or not re.fullmatch(r"[a-z0-9-]+\.trycloudflare\.com", host):
+                      return None
+                  if (state / "closed").exists():
+                      return None
+                  deadline = state / "deadline"
+                  if deadline.exists():
+                      left = float(deadline.read_text()) - time.monotonic()
+                      return host if math.isfinite(left) and 0 < left <= 3600 else None
+                  if (state / "verify").is_file() and hmac.compare_digest(presented, proof):
+                      return host
+              except (OSError, ValueError):
+                  pass
+              return None
+          class Gate(BaseHTTPRequestHandler):
+              server_version = "Preview"
+              sys_version = ""
+              def log_message(self, *args): pass
+              def setup(self):
+                  super().setup()
+                  self.connection.settimeout(12)
+              def common(self, result):
+                  self.send_header("Cache-Control", "private, no-store, max-age=0")
+                  self.send_header("Cloudflare-CDN-Cache-Control", "no-store")
+                  self.send_header("Referrer-Policy", "no-referrer")
+                  self.send_header("X-Content-Type-Options", "nosniff")
+                  self.send_header("X-Elmo-Gate", result)
+              def refuse(self, status, result):
+                  self.send_response(status)
+                  self.common(result)
+                  self.send_header("Content-Length", "0")
+                  self.end_headers()
+              def serve(self):
+                  host = phase(self.headers.get("X-Preview-Verify",""))
+                  if not host:
+                      return self.refuse(503, "closed")
+                  origin = "https://" + host
+                  raw = self.requestline.split(" ", 2)[1]
+                  path, _, query = raw.partition("?")
+                  if "%24" in path and path.replace("%24", "$") in assets:
+                      path = path.replace("%24", "$")
+                  kind = route(self.command, path)
+                  if not kind or len(raw) > 16384 or self.headers.get("Transfer-Encoding"):
+                      return self.refuse(403, "denied")
+                  headers = {k:v for k,v in self.headers.items() if k.lower() in
+                             {"accept", "accept-language", "cookie", "content-type", "user-agent"}
+                             or k.lower().startswith(("x-tsr-", "x-tss-"))}
+                  headers.update({"Host":host, "X-Forwarded-Proto":"https", "X-Forwarded-Host":host,
+                                  "Accept-Encoding":"identity"})
+                  body = None
+                  if kind == "login":
+                      lengths = self.headers.get_all("Content-Length", [])
+                      if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,4}", lengths[0]) or not 0 < int(lengths[0]) <= 2048:
+                          return self.refuse(403, "denied")
+                      if self.headers.get("Origin") != origin or self.headers.get_content_type() != "application/json" or query:
+                          return self.refuse(403, "denied")
+                      try:
+                          submitted = json.loads(self.rfile.read(int(lengths[0])))
+                      except (ValueError, UnicodeError):
+                          return self.refuse(403, "denied")
+                      identity = {"email":"demo@elmohq.com", "password":"demo"}
+                      if submitted != identity:
+                          return self.refuse(403, "denied")
+                      body = json.dumps(identity).encode()
+                      headers["Origin"] = origin
+                  elif self.headers.get("Content-Length","0") != "0":
+                      return self.refuse(403, "denied")
+                  conn = http.client.HTTPConnection("127.0.0.1", 1518, timeout=15)
+                  try:
+                      conn.request(self.command, path if kind == "asset" else raw, body, headers)
+                      reply = conn.getresponse()
+                      if reply.status >= 400:
+                          return self.refuse(reply.status, "upstream-refused")
+                      location = reply.getheader("Location")
+                      if location and urlsplit(urljoin(origin, location))[:2] != ("https",host):
+                          return self.refuse(502, "unavailable")
+                      data = reply.read(32*1024*1024 + 1)
+                      if len(data) > 32*1024*1024:
+                          return self.refuse(502, "unavailable")
+                      self.send_response(reply.status)
+                      for k,v in reply.getheaders():
+                          if k.lower() in {"content-type","content-encoding","location","set-cookie","vary"} or k.lower().startswith(("x-tsr-","x-tss-")):
+                              self.send_header(k,v)
+                      self.common("demo")
+                      self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'")
+                      self.send_header("Content-Length", str(len(data)))
+                      self.end_headers()
+                      if self.command != "HEAD":
+                          self.wfile.write(data)
+                  except (OSError, http.client.HTTPException):
+                      self.close_connection = True
+                      return self.refuse(502, "unavailable")
+                  finally:
+                      conn.close()
+              do_HEAD = do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = serve
+          if __name__ == "__main__":
+              ThreadingHTTPServer(("127.0.0.1", 18443), Gate).serve_forever()
+          PY
+          python3 -I spawn.py gate python3 -I "$STATE/gate.py"
+          for i in {1..20}; do
+            if [[ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18443/)" == 503 ]]; then break; fi
+            sleep 1
+          done
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18443/)" = 503
+          HOME="$STATE/tunnel-home" python3 -I spawn.py tunnel "$STATE/cloudflared" tunnel \
+            --no-autoupdate --metrics 127.0.0.1:18444 --url http://127.0.0.1:18443 --output json
+          python3 -I - <<'PY'
+          from pathlib import Path
+          import re, time
+          for _ in range(90):
+              match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com\b", Path("tunnel.log").read_text(errors="replace"))
+              if match:
+                  Path("url").write_text(match[0])
+                  break
+              time.sleep(1)
+          else:
+              raise SystemExit(1)
+          PY
+
+      - name: Verify the closed gate and the accepted Demo over real HTTPS
+        run: |
+          exec >/dev/null 2>&1
+          umask 077
+          cd "$STATE"
+          cat > check-https.py <<'PY'
+          import http.client, json, secrets, sys, time
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          origin = Path("url").read_text()
+          host = urlsplit(origin).hostname
+          def check(method, path, expected, marker, *, verify=False, data=None):
+              headers = {"Cache-Control": "no-cache"}
+              if verify:
+                  headers["X-Preview-Verify"] = Path("proof").read_text()
+              if data is not None:
+                  headers.update({"Content-Type": "application/json", "Origin": origin})
+              conn = http.client.HTTPSConnection(host, timeout=12)
+              try:
+                  conn.request(method, path, data, headers)
+                  r = conn.getresponse()
+                  assert (r.status, r.getheader("X-Elmo-Gate")) == (expected, marker)
+                  assert "no-store" in r.getheader("Cache-Control", "")
+                  if marker == "demo":
+                      assert json.loads(r.read(2048)) == {"status":"ok"}
+              finally:
+                  conn.close()
+          fresh = "/api/health?check=" + secrets.token_hex(8)
+          if sys.argv[1] == "closed":
+              for _ in range(30):
+                  try:
+                      check("GET", fresh, 503, "closed")
+                      break
+                  except (AssertionError, OSError, http.client.HTTPException):
+                      time.sleep(2)
+              else:
+                  raise SystemExit(1)
+          elif sys.argv[1] == "verify":
+              check("GET", fresh, 503, "closed")
+              check("GET", fresh, 200, "demo", verify=True)
+              for path in ("/admin", "/app/org/default/settings", "/app/org/default/brand/default/settings/brand",
+                           "/app/org/default/brand/default/prompts/edit", "/api/v1/brands", "/api/auth/admin/list-users", "/.git/config",
+                           "/apps/web/src/routes/index.tsx", "/assets/preview.js.map"):
+                  check("GET", path, 403, "denied", verify=True)
+              for method, path in (("POST","/api/v1/prompts"), ("PATCH","/api/v1/brands/default"),
+                                   ("DELETE","/api/v1/competitors/default")):
+                  check(method, path, 403, "denied", verify=True)
+              check("POST", "/api/auth/sign-in/email", 403, "denied", verify=True,
+                    data='{"email":"other@example.test","password":"synthetic"}')
+          elif sys.argv[1] == "public":
+              check("GET", fresh, 200, "demo")
+          else:
+              raise SystemExit(1)
+          PY
+          python3 -I check-https.py closed
+          cd "$WORK"
+          PREVIEW_ORIGIN="$(cat "$STATE/url")" PREVIEW_ADMIN_KEY='' docker compose up -d --no-deps --no-build --force-recreate web-demo
+          python3 -I "$STATE/inventory.py" public
+          curl -fsS --retry 40 --retry-all-errors --retry-delay 2 --max-time 4 \
+            http://127.0.0.1:1518/api/health | jq -e '.status == "ok"'
+          cd "$STATE"
+          touch verify
+          python3 -I check-https.py verify
+          node "$WORK/e2e/preview-browser.cjs" verify
+          python3 -I check-https.py verify
+
+      - name: Publish the verified URL and keep the preview open for one hour
+        run: |
+          exec 3>&1 >/dev/null 2>&1
+          umask 077
+          cd "$STATE"
+          python3 -I - <<'PY'
+          import os, time
+          from pathlib import Path
+          now = time.monotonic()
+          # Reserve time inside the job's 120 minutes for teardown and a terminal HTTPS probe.
+          assert now - float(Path("start").read_text()) < 53 * 60
+          Path("deadline.new").write_text(str(now + 3600))
+          Path("deadline.new").replace("deadline")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              url = Path("url").read_text()
+              summary.write(f"## Verified read-only Elmo Demo\n\n[Open the synthetic Demo]({url})\n\n"
+                            "Local setup, Demo setup and 17 Demo cases passed. "
+                            "Public HTTPS sign-in and gateway restrictions verified. Available for 60 minutes.\n")
+          PY
+          echo "::notice title=Verified temporary Demo::$(cat url)" >&3
+          failures=0
+          while true; do
+            left="$(python3 -c 'import math,time; print(math.ceil(float(open("deadline").read())-time.monotonic()))')"
+            (( left > 0 )) || break
+            if python3 -I check-https.py public; then failures=0; else failures=$((failures+1)); fi
+            if (( failures >= 3 )); then exit 1; fi
+            sleep "$((left < 45 ? left : 45))"
+          done
+
+      - name: Close access and verify all temporary resources and the public endpoint
         if: always()
         run: |
-          set +e
-          if [[ -f "$RUNNER_TEMP/cloudflared.pid" ]]; then
-            pid="$(cat "$RUNNER_TEMP/cloudflared.pid")"
-            kill -TERM "$pid" 2>/dev/null || true
-            for attempt in $(seq 1 10); do
-              kill -0 "$pid" 2>/dev/null || break
-              sleep 1
-            done
-            kill -KILL "$pid" 2>/dev/null || true
-          fi
-          if [[ -f "$RUNNER_TEMP/preview-placeholder.pid" ]]; then
-            pid="$(cat "$RUNNER_TEMP/preview-placeholder.pid")"
-            kill -TERM "$pid" 2>/dev/null || true
-            kill -KILL "$pid" 2>/dev/null || true
-          fi
-
-          work="$RUNNER_TEMP/elmo-b1/work"
-          if [[ -f "$work/e2e/.elmo/elmo.yaml" ]]; then
-            (cd "$work" && docker compose down --volumes --remove-orphans) || true
-          fi
-
-          docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" | xargs -r docker rm -f -v || true
-          docker volume ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" | xargs -r docker volume rm || true
-          docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME" | xargs -r docker network rm || true
-
-          containers="$(docker ps -aq --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
-          volumes="$(docker volume ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
-          networks="$(docker network ls -q --filter "label=com.docker.compose.project=$COMPOSE_PROJECT_NAME")"
-          rm -rf "$RUNNER_TEMP/elmo-b1" "$RUNNER_TEMP/cloudflared-home" "$RUNNER_TEMP/cloudflared" "$RUNNER_TEMP/cloudflared.log" "$RUNNER_TEMP/cloudflared.pid" "$RUNNER_TEMP/preview-placeholder" "$RUNNER_TEMP/preview-placeholder.log" "$RUNNER_TEMP/preview-placeholder.pid"
-
-          if [[ -n "$containers" || -n "$volumes" || -n "$networks" ]]; then
-            echo "::error::Temporary Docker resource cleanup could not be verified."
-            exit 1
-          fi
-          echo "Temporary source, tunnel, placeholder, containers, networks and volumes removed and verified."
+          exec 3>&1 >/dev/null 2>&1
+          echo 'TMPDIR=/tmp' >> "$GITHUB_ENV"
+          python3 -I - <<'PY'
+          import http.client, json, os, re, shutil, signal, socket, subprocess, time
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+          state, root = temp / "elmo-preview", temp / "elmo-b1"
+          project = os.environ["COMPOSE_PROJECT_NAME"]
+          assert re.fullmatch(r"jx-elmo-demo-[0-9]+-[0-9]+", project)
+          assert all(p.parent == temp and not p.is_symlink() for p in (state, root))
+          problems = []
+          def checked(label, fn):
+              try:
+                  fn()
+              except Exception:
+                  problems.append(label)
+          def docker(*args):
+              return subprocess.check_output(["docker", *args], stderr=subprocess.DEVNULL, text=True).strip()
+          def require(condition):
+              if not condition: raise RuntimeError("verification")
+          url = (state / "url").read_text() if (state / "url").is_file() else ""
+          if state.exists():
+              (state / "closed").touch()
+          def stop(name):
+              record = state / (name + ".pid")
+              if not record.exists(): return
+              pid, start = json.loads(record.read_text())
+              def live():
+                  try:
+                      fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                      return fields[19] == start and fields[0] != "Z"
+                  except FileNotFoundError:
+                      return False
+              for sig in (signal.SIGTERM, signal.SIGKILL):
+                  if not live(): break
+                  require(os.getpgid(pid) == pid)
+                  os.killpg(pid, sig)
+                  for _ in range(25):
+                      if not live(): break
+                      time.sleep(.2)
+              require(not live())
+          for service in ("tunnel", "gate", "relay"):
+              checked("process-" + service, lambda s=service: stop(s))
+          def remaining_processes():
+              matches = []
+              prefixes = tuple(os.fsencode(p) + b"/" for p in (state, root))
+              for proc in Path("/proc").glob("[0-9]*"):
+                  try:
+                      if proc.stat().st_uid != os.getuid(): continue
+                      args = (proc / "cmdline").read_bytes().split(b"\0")
+                      if any(a.startswith(prefixes) or any(b"="+prefix in a for prefix in prefixes) for a in args):
+                          matches.append(int(proc.name))
+                  except (FileNotFoundError, PermissionError, ProcessLookupError):
+                      continue
+              return matches
+          def children():
+              for sig in (signal.SIGTERM, signal.SIGKILL):
+                  for pid in remaining_processes():
+                      try: os.kill(pid, sig)
+                      except ProcessLookupError: pass
+                  if not remaining_processes(): return
+                  time.sleep(1)
+              require(not remaining_processes())
+          checked("background-processes", children)
+          label = "label=com.docker.compose.project=" + project
+          install = "label=preview.run=" + project
+          builder = project + "-builder"
+          def remove_set(items, *args):
+              for item in items.split():
+                  docker(*args, item)
+          def containers():
+              for f in (label, install):
+                  remove_set(docker("ps", "-aq", "--filter", f), "rm", "-f", "-v")
+                  require(not docker("ps", "-aq", "--filter", f))
+          def volumes():
+              remove_set(docker("volume", "ls", "-q", "--filter", label), "volume", "rm")
+              require(not docker("volume", "ls", "-q", "--filter", label))
+          def networks():
+              remove_set(docker("network", "ls", "-q", "--filter", label), "network", "rm")
+              require(not docker("network", "ls", "-q", "--filter", label))
+          def build_resources():
+              names = docker("buildx", "ls", "--format", "{{.Name}}").splitlines()
+              if builder in names:
+                  docker("buildx", "rm", "--force", builder)
+              require(builder not in docker("buildx", "ls", "--format", "{{.Name}}").splitlines())
+              engine = "buildx_buildkit_" + builder + "0"
+              require(not docker("ps", "-aq", "--filter", "name=^/" + engine + "$"))
+              require(engine+"_state" not in docker("volume", "ls", "-q").splitlines())
+              for target in ("web", "migrate"):
+                  tag = project + "-" + target + ":local"
+                  if docker("image", "ls", "-q", tag): docker("image", "rm", tag)
+                  require(not docker("image", "ls", "-q", tag))
+          for label_name, fn in (("containers",containers),("volumes",volumes),("networks",networks),("builder",build_resources)):
+              checked(label_name, fn)
+          def listeners():
+              for port in (5432,1515,1518,18443,18444):
+                  with socket.socket() as s:
+                      s.settimeout(1)
+                      require(s.connect_ex(("127.0.0.1",port)) != 0)
+          checked("listeners", listeners)
+          def erase(path):
+              if path.exists(): shutil.rmtree(path)
+              require(not path.exists())
+          for directory in (root, state):
+              checked("temporary-files", lambda d=directory: erase(d))
+          def terminal():
+              if not url: return
+              require(re.fullmatch(r"https://[a-z0-9-]+\.trycloudflare\.com", url))
+              host = urlsplit(url).hostname
+              def gone(path):
+                  conn = http.client.HTTPSConnection(host, timeout=5)
+                  try:
+                      conn.request("GET", path + "?closed=" + str(time.time_ns()), headers={"Cache-Control":"no-cache"})
+                      r = conn.getresponse()
+                      return (r.status in (404,410,502,503,530) and bool(r.getheader("CF-Ray"))
+                              and r.getheader("X-Elmo-Gate") != "demo")
+                  except socket.gaierror as e:
+                      if e.errno != socket.EAI_NONAME: return False
+                      # A general resolver outage is insufficient evidence.
+                      return bool(socket.getaddrinfo("api.github.com", 443))
+                  except (OSError, http.client.HTTPException):
+                      return False
+                  finally:
+                      conn.close()
+              until = time.monotonic() + 90
+              while time.monotonic() < until:
+                  if gone("/") and gone("/api/health"): return
+                  time.sleep(3)
+              raise RuntimeError("endpoint still reachable or teardown inconclusive")
+          checked("https-withdrawal", terminal)
+          if problems:
+              os.write(3, ("::error::Unverified cleanup: " + ", ".join(problems) + "\n").encode())
+              raise SystemExit(1)
+          os.write(3, b"Temporary resource cleanup verified.\n")
+          PY
