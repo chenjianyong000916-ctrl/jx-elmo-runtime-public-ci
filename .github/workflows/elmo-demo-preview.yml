@@ -21,7 +21,6 @@ jobs:
       run:
         shell: bash --noprofile --norc -euo pipefail {0}
     env:
-      COMPOSE_FILE: e2e/.elmo/elmo.yaml:e2e/modes.yaml:e2e/preview-override.yaml
       COMPOSE_PROJECT_NAME: jx-elmo-demo-${{ github.run_id }}-${{ github.run_attempt }}
       DISABLE_TELEMETRY: "1"
       CI: "true"
@@ -254,10 +253,50 @@ jobs:
           if (( build_rc != 0 )); then exit "$build_rc"; fi
           run_stage builder_remove docker buildx rm "$COMPOSE_PROJECT_NAME-builder"
 
-      - name: Generate disposable configuration on an internal network without Docker port publication
+      - name: Prepare offline configuration and start only PostgreSQL 18 behind verified bridge filters
         run: |
-          exec >/dev/null 2>&1
           umask 077
+          if cat 2>/dev/null > "$STATE/stage.sh" <<'SH'
+          # Only the parent prints fixed, allowlisted fields. Keep -e active inside
+          # the child, including functions with more than one command.
+          stage() {
+            local name="$1" db="$2" rc log class=OK
+            shift 2
+            case "$name" in
+              configure|bridge|firewall|postgres|pg_ready|isolation|database|migrate_1|verify_1|migrate_2|verify_2|web_local|web_demo|inventory|local_health|demo_health|seed|seed_check|local_setup|demo_tests|revoke|learn|remove_local|tunnel|https_closed|recreate_demo|https_verify|publish|monitor) ;;
+              *) return 64 ;;
+            esac
+            case "$db" in none|elmo|elmo_cloud|elmo_whitelabel) ;; *) return 64 ;; esac
+            umask 077
+            if log="$(mktemp "$STATE/$name.$db.XXXXXX" 2>/dev/null)"; then
+              set +e
+              (set -euo pipefail; "$@") 2>/dev/null >"$log" 2>&1 3>&-
+              rc=$?
+              set -e
+              if (( rc != 0 )); then class=${name^^}_FAILED; fi
+            else
+              rc=$?
+              class=PRIVATE_LOG_FAILED
+            fi
+            (printf 'stage=%s db=%s exit_code=%d class=%s\n' "$name" "$db" "$rc" "$class") || :
+            return "$rc"
+          }
+          runtime() { stage "$1" "$2" python3 -I "$STATE/runtime.py" "$@"; }
+          health() {
+            local body
+            body="$(curl -fsS --retry "${2:-45}" --retry-all-errors --retry-delay 2 --max-time 4 \
+              "http://127.0.0.1:$1/api/health")"
+            jq -es 'length == 1 and .[0].status == "ok"' <<< "$body"
+          }
+          SH
+          then :
+          else
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          fi
+          source "$STATE/stage.sh" 2>/dev/null || {
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          }
+          configure() {
           cd "$WORK"
           # Run the original CLI wizard offline. Its dev paths must refer to this worktree.
           sudo unshare --net -- setpriv --reuid="$(id -u)" --regid="$(id -g)" --init-groups \
@@ -279,125 +318,6 @@ jobs:
                       ONBOARDING_LLM_TARGET="stub:stub", TYPESAFE_API_KEY="stub", DISABLE_TELEMETRY="1")
           p.write_text("".join(f"{k}={v}\n" for k, v in keep.items()))
           PY
-          cat > e2e/preview-override.yaml <<'YAML'
-          networks:
-            default:
-              internal: true
-          services:
-            postgres:
-              ports: !reset []
-            web:
-              image: ${COMPOSE_PROJECT_NAME}-web:local
-              ports: !reset []
-            web-demo:
-              image: ${COMPOSE_PROJECT_NAME}-web:local
-              ports: !reset []
-              environment:
-                APP_URL: ${PREVIEW_ORIGIN:-http://localhost:1518}
-                VITE_APP_URL: ${PREVIEW_ORIGIN:-http://localhost:1518}
-                ADMIN_API_KEYS: ${PREVIEW_ADMIN_KEY-test-api-key-e2e}
-            db-migrate:
-              image: ${COMPOSE_PROJECT_NAME}-migrate:local
-            db-migrate-cloud:
-              image: ${COMPOSE_PROJECT_NAME}-migrate:local
-            db-migrate-whitelabel:
-              image: ${COMPOSE_PROJECT_NAME}-migrate:local
-            web-cloud:
-              profiles: [unused]
-              ports: !reset []
-            web-whitelabel:
-              profiles: [unused]
-              ports: !reset []
-            worker:
-              profiles: [unused]
-          YAML
-          docker compose config --quiet
-          docker compose up -d --no-build web web-demo db-migrate-cloud db-migrate-whitelabel
-
-      - name: Inspect actual containers and prepare loopback-only access for the original fixtures
-        run: |
-          exec >/dev/null 2>&1
-          umask 077
-          cd "$WORK"
-          cat > "$STATE/inventory.py" <<'PY'
-          import ipaddress, json, os, subprocess, sys, time
-          from pathlib import Path
-          state = Path(os.environ["STATE"])
-          project = os.environ["COMPOSE_PROJECT_NAME"]
-          network = project + "_default"
-          def docker(*args):
-              return subprocess.check_output(["docker", *args], text=True)
-          ids = docker("ps", "-aq", "--filter", "label=com.docker.compose.project=" + project).split()
-          net, = json.loads(docker("network", "inspect", network))
-          assert net["Internal"] and net["Driver"] == "bridge"
-          active = {"postgres": (5432, 5432), "web-demo": (1518, 3000)}
-          if sys.argv[1] == "local":
-              active["web"] = (1515, 3000)
-          init = {"db-migrate", "mode-databases", "db-migrate-cloud", "db-migrate-whitelabel"}
-          for _ in range(90):
-              rows = json.loads(docker("inspect", *ids))
-              by_name = {row["Config"]["Labels"]["com.docker.compose.service"]: row for row in rows}
-              assert len(rows) == len(by_name) and set(by_name) == set(active) | init
-              if all(by_name[k]["State"]["Status"] == "exited" for k in init):
-                  break
-              time.sleep(2)
-          assert all(by_name[k]["State"]["Status"] == "exited" and by_name[k]["State"]["ExitCode"] == 0 for k in init)
-          addresses = {}
-          for name, row in by_name.items():
-              host, netinfo = row["HostConfig"], row["NetworkSettings"]
-              assert not host["PublishAllPorts"] and not any((host["PortBindings"] or {}).values())
-              assert not any((netinfo["Ports"] or {}).values()) and host["NetworkMode"] == network
-              if name not in active:
-                  continue
-              assert row["State"]["Running"] and set(netinfo["Networks"]) == {network}
-              address = str(ipaddress.IPv4Address(netinfo["Networks"][network]["IPAddress"]))
-              port, inside = active[name]
-              addresses[port] = [address, inside]
-              if name.startswith("web"):
-                  env = dict(v.split("=", 1) for v in row["Config"]["Env"])
-                  assert env["DEPLOYMENT_MODE"] == ("demo" if name == "web-demo" else "local")
-                  assert env["SCRAPE_TARGETS"] == env["ONBOARDING_LLM_TARGET"] == "stub:stub"
-                  assert env["TYPESAFE_API_KEY"] == "stub" and env["DISABLE_TELEMETRY"] == "1"
-                  assert not any(env.get(k) for k in ("OPENAI_API_KEY", "ANTHROPIC_API_KEY", "MISTRAL_API_KEY",
-                                 "OPENROUTER_API_KEY", "DATAFORSEO_LOGIN", "DATAFORSEO_PASSWORD", "SENTRY_DSN"))
-                  if sys.argv[1] == "public":
-                      assert not env["ADMIN_API_KEYS"] and env["APP_URL"] == env["VITE_APP_URL"] == (state / "url").read_text()
-          tmp = state / "addresses.new"
-          tmp.write_text(json.dumps(addresses))
-          tmp.replace(state / "addresses")
-          PY
-          python3 -I "$STATE/inventory.py" local
-          # The internal Docker bridge is reachable by the runner. The stock seed
-          # and specs hard-code localhost ports; only these runner relays bind them.
-          cat > "$STATE/relay.py" <<'PY'
-          import asyncio, json, os
-          from pathlib import Path
-          addresses = Path(os.environ["STATE"]) / "addresses"
-          async def relay(reader, writer):
-              target = None
-              try:
-                  port = str(writer.get_extra_info("sockname")[1])
-                  host, number = json.loads(addresses.read_text())[port]
-                  remote, target = await asyncio.open_connection(host, number)
-                  async def copy(src, dst):
-                      while chunk := await src.read(65536):
-                          dst.write(chunk)
-                          await dst.drain()
-                      if dst.can_write_eof():
-                          dst.write_eof()
-                  await asyncio.gather(copy(reader, target), copy(remote, writer))
-              except (KeyError, OSError, ConnectionError):
-                  pass
-              finally:
-                  writer.close()
-                  if target:
-                      target.close()
-          async def main():
-              servers = [await asyncio.start_server(relay, "127.0.0.1", port) for port in (5432, 1515, 1518)]
-              (addresses.parent / "relay-ready").touch()
-              await asyncio.gather(*(s.serve_forever() for s in servers))
-          asyncio.run(main())
-          PY
           cat > "$STATE/spawn.py" <<'PY'
           import json, os, subprocess, sys
           from pathlib import Path
@@ -408,24 +328,332 @@ jobs:
               ticks = Path(f"/proc/{p.pid}/stat").read_text().rsplit(")", 1)[1].split()[19]
               (state / (name + ".pid")).write_text(json.dumps([p.pid, ticks]))
           PY
-          python3 -I "$STATE/spawn.py" relay python3 -I "$STATE/relay.py"
-          for i in {1..10}; do [[ -f "$STATE/relay-ready" ]] && break; sleep 1; done
-          test -f "$STATE/relay-ready"
-          for port in 1515 1518; do
-            curl -fsS --retry 45 --retry-all-errors --retry-delay 2 --max-time 4 \
-              "http://127.0.0.1:$port/api/health" | jq -e '.status == "ok"'
+          cat > "$STATE/runtime.py" <<'PY'
+          import hashlib, ipaddress, json, os, re, shlex, socket, subprocess, sys, time
+          from pathlib import Path
+          state, work = Path(os.environ["STATE"]), Path(os.environ["WORK"])
+          project = os.environ["COMPOSE_PROJECT_NAME"]
+          assert re.fullmatch(r"jx-elmo-demo-[0-9]+-[0-9]+", project)
+          label = "preview.run=" + project
+          network = project + "-net"
+          bridge = "je" + hashlib.sha256(project.encode()).hexdigest()[:12]
+          volume = project + "-pg"
+          pg = project + "-postgres"
+          image = "postgres:18-alpine"
+          databases = ("elmo", "elmo_cloud", "elmo_whitelabel")
+          ports = {"postgres": (5432,5432), "web": (1515,3000), "web-demo": (1518,3000)}
+          sysctls = {f"net.ipv6.conf.{scope}.disable_ipv6":"1" for scope in ("all","default")}
+          rules = [
+              ["DOCKER-USER","-i",bridge,"!","-o",bridge],
+              ["DOCKER-USER","-o",bridge,"!","-i",bridge],
+              ["INPUT","-i",bridge],
+          ]
+          for rule in rules:
+              rule.extend(["-m","conntrack","!","--ctstate","ESTABLISHED,RELATED","-m","comment","--comment",project,"-j","DROP"])
+
+          def command(*args):
+              return subprocess.check_output(args, text=True).strip()
+          def docker(*args):
+              return command("docker", *args)
+          def ipt(*args):
+              return command("sudo","-n","iptables","-w","5",*args)
+          def inspect(kind, name):
+              row, = json.loads(docker(kind,"inspect",name))
+              return row
+          def net():
+              row = inspect("network", network)
+              assert row["Driver"] == "bridge" and not row["Internal"] and row["EnableIPv6"] is False
+              assert row["Labels"]["preview.run"] == project and row["Options"]["com.docker.network.bridge.name"] == bridge
+              config, = row["IPAM"]["Config"]
+              assert ipaddress.IPv4Address(config["Gateway"]) in ipaddress.IPv4Network(config["Subnet"])
+              return row
+          def create_bridge():
+              assert int(docker("version","--format","{{.Server.Version}}").split(".")[0]) >= 28
+              assert not Path("/sys/class/net",bridge).exists()
+              assert network not in docker("network","ls","--format","{{.Name}}").splitlines()
+              assert volume not in docker("volume","ls","-q").splitlines()
+              assert not docker("ps","-aq","--filter","label="+label)
+              docker("network","create","--label",label,"--driver","bridge","--ipv6=false",
+                     "--opt","com.docker.network.bridge.name="+bridge,network)
+              assert not net()["Containers"]
+          def check_firewall():
+              def entries(chain):
+                  return [shlex.split(line) for line in ipt("-S",chain).splitlines() if line.startswith("-A ")]
+              assert entries("FORWARD")[0] == ["-A","FORWARD","-j","DOCKER-USER"]
+              for chain, count in (("DOCKER-USER",2),("INPUT",1)):
+                  first = entries(chain)[:count]
+                  assert len(first) == count and all(project in line and bridge in line and line[-1] == "DROP" for line in first)
+              for rule in rules:
+                  ipt("-C",*rule)
+          def install_firewall():
+              assert not net()["Containers"]
+              (state / "firewall-started").touch()
+              for rule in rules:
+                  ipt("-I",*rule)
+              check_firewall()
+          def remove_firewall():
+              # Never open a still-connected bridge, even on partial startup.
+              assert not docker("ps","-aq","--filter","label="+label)
+              assert network not in docker("network","ls","--format","{{.Name}}").splitlines()
+              assert not Path("/sys/class/net",bridge).exists()
+              for rule in rules:
+                  try:
+                      ipt("-C",*rule)
+                  except subprocess.CalledProcessError as ex:
+                      if ex.returncode != 1: raise
+                  else:
+                      ipt("-D",*rule)
+              assert all(project not in shlex.split(line) for line in ipt("-S").splitlines())
+          def url(db):
+              assert db in databases
+              return "postgres://postgres:postgres@postgres:5432/" + db
+          def sql(db, statement):
+              return docker("exec",pg,"psql","-XAt","-v","ON_ERROR_STOP=1","-U","postgres","-d",db,"-c",statement)
+          def create(service, tag, *extra):
+              check_firewall()
+              name = project+"-"+service
+              opts = []
+              for key, value in sysctls.items():
+                  opts += ["--sysctl",key+"="+value]
+              if service in ports:
+                  host, inside = ports[service]
+                  opts += ["--publish",f"127.0.0.1:{host}:{inside}/tcp"]
+              docker("create","--name",name,"--label",label,"--pull=never","--network",network,
+                     "--dns","127.0.0.1","--log-driver","none","--cap-drop","NET_RAW",*opts,*extra,tag)
+              row = inspect("container",name)
+              assert row["Config"]["Image"] == tag and row["State"]["Status"] == "created"
+              check_container(service,row,net(),running=False)
+              return name
+          def check_container(service,row,bridge_net,running=True):
+              host, info, cfg = row["HostConfig"],row["NetworkSettings"],row["Config"]
+              assert cfg["Labels"]["preview.run"] == project and not host["Privileged"] and not host["PublishAllPorts"]
+              assert host["NetworkMode"] in (network,bridge_net["Id"]) and host["Dns"] == ["127.0.0.1"]
+              assert all(host["Sysctls"].get(k) == v for k,v in sysctls.items())
+              bindings = {}
+              if service in ports:
+                  outside,inside = ports[service]
+                  bindings = {f"{inside}/tcp":[{"HostIp":"127.0.0.1","HostPort":str(outside)}]}
+              assert (host["PortBindings"] or {}) == bindings
+              actual = {k:v for k,v in (info["Ports"] or {}).items() if v}
+              if running:
+                  assert row["State"]["Running"] and actual == bindings and set(info["Networks"]) == {network}
+                  link = info["Networks"][network]
+                  assert link["NetworkID"] == bridge_net["Id"] and not link.get("GlobalIPv6Address") and not link.get("IPv6Gateway")
+                  assert ipaddress.IPv4Address(link["IPAddress"]) in ipaddress.IPv4Network(bridge_net["IPAM"]["Config"][0]["Subnet"])
+                  values = docker("exec",row["Id"],"cat",*[f"/proc/sys/net/ipv6/conf/{s}/disable_ipv6" for s in ("all","default","eth0")])
+                  assert values.splitlines() == ["1","1","1"]
+              else:
+                  assert not actual or actual == bindings
+                  assert set(info["Networks"] or {}) <= {network}
+              env = dict(v.split("=",1) for v in cfg["Env"])
+              assert not any(env.get(k) for k in ("OPENAI_API_KEY","ANTHROPIC_API_KEY","MISTRAL_API_KEY",
+                             "OPENROUTER_API_KEY","DATAFORSEO_LOGIN","DATAFORSEO_PASSWORD","SENTRY_DSN"))
+              if service == "migrate":
+                  assert cfg["Cmd"] == ["./node_modules/.bin/drizzle-kit","migrate"] and cfg["WorkingDir"] == "/app/packages/lib"
+              if service.startswith("web"):
+                  assert env["DEPLOYMENT_MODE"] == ("demo" if service == "web-demo" else "local")
+                  assert env["DATABASE_URL"] == url("elmo")
+                  assert env["SCRAPE_TARGETS"] == env["ONBOARDING_LLM_TARGET"] == "stub:stub"
+                  assert env["TYPESAFE_API_KEY"] == "stub" and env["DISABLE_TELEMETRY"] == "1"
+                  public = (state / "url").exists()
+                  assert not public or service == "web-demo"
+                  origin = (state / "url").read_text() if public else f"http://localhost:{ports[service][0]}"
+                  assert env["APP_URL"] == env["VITE_APP_URL"] == origin
+                  assert env["ADMIN_API_KEYS"] == ("" if public else "test-api-key-e2e")
+          def inventory(services):
+              check_firewall()
+              bridge_net = net()
+              names = {project+"-"+s for s in services}
+              assert set(docker("ps","-a","--filter","label="+label,"--format","{{.Names}}").splitlines()) == names
+              assert {c["Name"] for c in bridge_net["Containers"].values()} == names
+              for service in services:
+                  check_container(service,inspect("container",project+"-"+service),bridge_net)
+          def start_pg():
+              if not docker("image","ls","-q",image):
+                  docker("pull",image)
+                  (state / "pg-image").write_text(inspect("image",image)["Id"])
+              docker("volume","create","--label",label,volume)
+              assert inspect("volume",volume)["Labels"]["preview.run"] == project
+              create("postgres",image,"--network-alias","postgres","-v",volume+":/var/lib/postgresql",
+                     "-e","POSTGRES_DB=elmo","-e","POSTGRES_USER=postgres","-e","POSTGRES_PASSWORD=postgres")
+              docker("start",pg)
+          def pg_ready():
+              for _ in range(60):
+                  try:
+                      docker("exec",pg,"pg_isready","-h","127.0.0.1","-U","postgres","-d","elmo","-t","2")
+                      break
+                  except subprocess.CalledProcessError as ex:
+                      if ex.returncode not in (1,2): raise
+                      time.sleep(1)
+              else:
+                  raise RuntimeError("postgres readiness")
+              inventory(("postgres",))
+              assert int(sql("elmo","show server_version_num")) // 10000 == 18
+              cluster = sql("elmo","select system_identifier from pg_control_system()")
+              assert cluster.isdecimal()
+              subprocess.run(["node","--input-type=module","-e","""
+                  import pg from 'pg';
+                  import assert from 'node:assert/strict';
+                  const db = new pg.Client({host:'127.0.0.1',port:5432,user:'postgres',password:'postgres',
+                                            database:'elmo',connectionTimeoutMillis:5000});
+                  await db.connect();
+                  try {
+                    const {rows:[row]} = await db.query("select system_identifier::text as id from pg_control_system()");
+                    assert.equal(row.id,process.argv[1]);
+                  } finally { await db.end(); }
+              """,cluster],cwd=work/"e2e",check=True)
+          def isolation():
+              # Positive control and a blocked container connection to this runner only.
+              def dropped():
+                  row, = [line.split() for line in ipt("-L","INPUT","-nvx").splitlines() if project in line.split()]
+                  assert "DROP" in row and bridge in row
+                  return int(row[0])
+              gateway = net()["IPAM"]["Config"][0]["Gateway"]
+              with socket.socket() as listener:
+                  listener.bind((gateway,0))
+                  listener.listen()
+                  listener.settimeout(2)
+                  with socket.create_connection(listener.getsockname(),2):
+                      listener.accept()[0].close()
+                  before = dropped()
+                  probe = subprocess.run(["docker","exec",pg,"pg_isready","-h",gateway,"-p",
+                                          str(listener.getsockname()[1]),"-t","2"],timeout=10)
+                  assert probe.returncode == 2 and dropped() > before
+                  listener.setblocking(False)
+                  try:
+                      listener.accept()[0].close()
+                  except BlockingIOError:
+                      return
+                  raise RuntimeError("container reached runner")
+          def prepare(db):
+              assert db in databases
+              if db != "elmo":
+                  sql("elmo","CREATE DATABASE " + db)
+              assert sql(db,"SELECT to_regclass('drizzle.__drizzle_migrations') IS NULL") == "t"
+          def migrate(db):
+              name = create("migrate",project+"-migrate:local","-e","DATABASE_URL="+url(db))
+              assert "DATABASE_URL="+url(db) in inspect("container",name)["Config"]["Env"]
+              # Use the image's original CMD and record the container's own exit status.
+              result = subprocess.run(["docker","start","-a",name],timeout=240)
+              if result.returncode and inspect("container",name)["State"]["Status"] != "exited":
+                  result.check_returncode()
+              code = int(docker("wait",name))
+              if code:
+                  raise SystemExit(code if 0 < code <= 255 else 1)
+              result.check_returncode()
+              row = inspect("container",name)
+              assert row["State"]["Status"] == "exited" and row["State"]["ExitCode"] == 0
+              check_container("migrate",row,net(),running=False)
+              docker("rm","-v",name)
+          def expected_rows():
+              path = work / "packages/lib/src/db/migrations"
+              entries = json.loads((path / "meta/_journal.json").read_bytes())["entries"]
+              assert [e["idx"] for e in entries] == list(range(36))
+              result = []
+              for e in entries:
+                  assert re.fullmatch(r"[0-9]{4}_[A-Za-z0-9_-]+",e["tag"])
+                  digest = hashlib.sha256((path / (e["tag"]+".sql")).read_bytes()).hexdigest()
+                  result.append([e["when"],digest])
+              return result
+          def verify(db,second):
+              rows = json.loads(sql(db,"SELECT json_agg(json_build_array(id,created_at,hash) ORDER BY id) FROM drizzle.__drizzle_migrations"))
+              assert len(rows) == 36 and [row[1:] for row in rows] == expected_rows()
+              assert sql(db,"""
+                SELECT count(*)=1 FROM pg_catalog.pg_constraint c
+                WHERE c.conname='reports_brand_owner_fk' AND c.contype='f' AND c.convalidated
+                  AND c.conrelid='public.reports'::regclass AND c.confrelid='public.brands'::regclass
+                  AND c.confmatchtype='f' AND c.confupdtype='r' AND c.confdeltype='r'
+                  AND ARRAY(SELECT a.attname::text FROM unnest(c.conkey) WITH ORDINALITY k(n,i)
+                            JOIN pg_attribute a ON a.attrelid=c.conrelid AND a.attnum=k.n ORDER BY k.i)
+                      = ARRAY['organization_id','brand_id']
+                  AND ARRAY(SELECT a.attname::text FROM unnest(c.confkey) WITH ORDINALITY k(n,i)
+                            JOIN pg_attribute a ON a.attrelid=c.confrelid AND a.attnum=k.n ORDER BY k.i)
+                      = ARRAY['organization_id','id']
+              """) == "t"
+              assert sql(db,"""
+                SELECT count(*)=10 FROM pg_class WHERE relnamespace='public'::regnamespace AND relkind='r'
+                  AND relname IN ('brands','prompts','reports','report_dispatch','pilot_accounts','pilot_campaigns',
+                                  'pilot_prompt_slots','pilot_attempts','pilot_receipts','pilot_budget_events')
+              """) == "t"
+              record = state / (db+".rows")
+              if second:
+                  assert json.loads(record.read_text()) == rows
+              else:
+                  with record.open("x") as out: json.dump(rows,out)
+          def start_web(service,public=False):
+              origin = (state / "url").read_text() if public else f"http://localhost:{ports[service][0]}"
+              if public:
+                  assert re.fullmatch(r"https://[a-z0-9-]+\.trycloudflare\.com",origin)
+                  docker("rm","-f","-v",project+"-web-demo")
+                  inventory(("postgres",))
+              mode = "demo" if service == "web-demo" else "local"
+              name = create(service,project+"-web:local","--env-file",str(work/"e2e/.elmo/.env"),
+                            "-e","DEPLOYMENT_MODE="+mode,"-e","APP_URL="+origin,"-e","VITE_APP_URL="+origin,
+                            "-e","ADMIN_API_KEYS="+("" if public else "test-api-key-e2e"))
+              docker("start",name)
+              check_container(service,inspect("container",name),net())
+              if public: inventory(("postgres","web-demo"))
+          def remove_local():
+              docker("rm","-f","-v",project+"-web")
+              inventory(("postgres","web-demo"))
+              with socket.socket() as s:
+                  s.settimeout(2)
+                  assert s.connect_ex(("127.0.0.1",1515)) != 0
+
+          if __name__ == "__main__":
+              action, db = sys.argv[1:]
+              actions = {
+                  "bridge":create_bridge, "firewall":install_firewall, "remove_firewall":remove_firewall,
+                  "postgres":start_pg, "pg_ready":pg_ready, "isolation":isolation,
+                  "database":lambda:prepare(db), "migrate_1":lambda:migrate(db), "migrate_2":lambda:migrate(db),
+                  "verify_1":lambda:verify(db,False), "verify_2":lambda:verify(db,True),
+                  "web_local":lambda:start_web("web"), "web_demo":lambda:start_web("web-demo"),
+                  "inventory":lambda:inventory(("postgres","web","web-demo")), "remove_local":remove_local,
+                  "recreate_demo":lambda:start_web("web-demo",public=True),
+              }
+              try:
+                  actions[action]()
+              except subprocess.CalledProcessError as ex:
+                  raise SystemExit(ex.returncode if ex.returncode > 0 else 128 - ex.returncode)
+          PY
+          }
+          stage configure none configure
+          runtime bridge none
+          runtime firewall none
+          runtime postgres elmo
+          runtime pg_ready elmo
+          runtime isolation none
+
+      - name: Migrate each fresh database twice before starting the loopback web services
+        run: |
+          source "$STATE/stage.sh" 2>/dev/null || {
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          }
+          for db in elmo elmo_cloud elmo_whitelabel; do
+            runtime database "$db"
+            runtime migrate_1 "$db"
+            runtime verify_1 "$db"
+            runtime migrate_2 "$db"
+            runtime verify_2 "$db"
           done
+          runtime web_local elmo
+          stage local_health elmo health 1515
+          runtime web_demo elmo
+          stage demo_health elmo health 1518
+          runtime inventory none
 
       - name: Seed all three synthetic databases and run local setup plus the exact 17 Demo cases
         run: |
-          exec >/dev/null 2>&1
-          umask 077
-          cd "$WORK"
-          export CLUSTER_ID
-          CLUSTER_ID="$(docker compose exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U postgres -d elmo -c 'select system_identifier from pg_control_system()')"
-          [[ "$CLUSTER_ID" =~ ^[0-9]+$ ]]
+          source "$STATE/stage.sh" 2>/dev/null || {
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          }
           export NODE_OPTIONS=--dns-result-order=ipv4first
           export DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/elmo
+          seed() {
+          cd "$WORK"
+          export CLUSTER_ID
+          CLUSTER_ID="$(docker exec "$COMPOSE_PROJECT_NAME-postgres" psql -XAt -v ON_ERROR_STOP=1 -U postgres -d elmo -c 'select system_identifier from pg_control_system()')"
+          [[ "$CLUSTER_ID" =~ ^[0-9]+$ ]]
           cd "$WORK/e2e"
           # Prove the fixture's hard-coded localhost addresses lead to THIS fresh
           # cluster and all three migrated databases before the destructive seeder.
@@ -442,11 +670,16 @@ jobs:
           }
           JS
           env -u DATABASE_URL node node_modules/tsx/dist/cli.mjs seed.ts
-          cd "$WORK"
-          for db in elmo elmo_cloud elmo_whitelabel; do
-            test "$(docker compose exec -T postgres psql -XAt -v ON_ERROR_STOP=1 -U postgres -d "$db" \
-              -c "select (exists(select 1 from brands where id='default') and exists(select 1 from prompts where brand_id='default'))::int")" = 1
-          done
+          }
+          stage seed none seed
+          check_seed() {
+            local result
+            result="$(docker exec "$COMPOSE_PROJECT_NAME-postgres" psql -XAt -v ON_ERROR_STOP=1 -U postgres -d "$1" \
+              -c "select (exists(select 1 from brands where id='default') and exists(select 1 from prompts where brand_id='default'))::int")"
+            test "$result" = 1
+          }
+          for db in elmo elmo_cloud elmo_whitelabel; do stage seed_check "$db" check_seed "$db"; done
+          local_setup() {
           cd "$WORK/e2e"
           cat > preview.config.ts <<'TS'
           import config from "./playwright.config";
@@ -469,31 +702,44 @@ jobs:
           check(report)
           assert not report["errors"] and counts == expected
           PY
-          node node_modules/@playwright/test/cli.js test -c preview.config.ts --project=local:setup \
-            | python3 -I "$STATE/count.py" local
+          node node_modules/@playwright/test/cli.js test -c preview.config.ts --project=local:setup > "$STATE/local.json"
+          python3 -I "$STATE/count.py" local < "$STATE/local.json"
+          }
+          stage local_setup elmo local_setup
+          demo_tests() {
+          cd "$WORK/e2e"
           node node_modules/@playwright/test/cli.js test -c preview.config.ts --project=demo \
-            tests/demo/demo-deployment.spec.ts | python3 -I "$STATE/count.py" demo
+            tests/demo/demo-deployment.spec.ts > "$STATE/demo.json"
+          python3 -I "$STATE/count.py" demo < "$STATE/demo.json"
+          }
+          stage demo_tests elmo demo_tests
+          revoke() {
           cd "$WORK"
           # Only the public Demo identity will be allowed to sign in. Remove the
           # global admin grant the upstream test setup gave it and its old sessions.
-          docker compose exec -T postgres psql -Xq -v ON_ERROR_STOP=1 -U postgres -d elmo <<'SQL'
+          docker exec -i "$COMPOSE_PROJECT_NAME-postgres" psql -Xq -v ON_ERROR_STOP=1 -U postgres -d elmo <<'SQL'
           BEGIN;
           UPDATE "user" SET role='user', has_report_generator_access=false WHERE email='demo@elmohq.com';
           UPDATE member SET role='member' WHERE user_id IN (SELECT id FROM "user" WHERE email='demo@elmohq.com');
           DELETE FROM session WHERE user_id IN (SELECT id FROM "user" WHERE email='demo@elmohq.com');
           COMMIT;
           SQL
-          test "$(docker compose exec -T postgres psql -XAt -U postgres -d elmo -c \
+          count="$(docker exec "$COMPOSE_PROJECT_NAME-postgres" psql -XAt -U postgres -d elmo -c \
             "select count(*) from \"user\" u join member m on m.user_id=u.id where u.email='demo@elmohq.com'
              and u.role='user' and not u.has_report_generator_access and m.organization_id='default' and m.role='member'
-             and not exists (select 1 from member x where x.user_id=u.id and x.role<>'member')")" = 1
+             and not exists (select 1 from member x where x.user_id=u.id and x.role<>'member')")"
+          test "$count" = 1
+          }
+          stage revoke elmo revoke
 
       - name: Record the synthetic visitor's read routes and browser assets before starting a tunnel
         run: |
-          exec >/dev/null 2>&1
-          umask 077
+          source "$STATE/stage.sh" 2>/dev/null || {
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          }
+          learn() {
           cd "$WORK"
-          docker compose exec -T web-demo node --input-type=module - > "$STATE/assets" <<'JS'
+          docker exec -i "$COMPOSE_PROJECT_NAME-web-demo" node --input-type=module - > "$STATE/assets" <<'JS'
           import fs from 'node:fs';
           import path from 'node:path';
           const root = '/app/.output/public', assets = [];
@@ -570,13 +816,17 @@ jobs:
           main().catch(() => { process.exitCode=1; });
           JS
           node "$WORK/e2e/preview-browser.cjs" learn
+          }
+          stage learn elmo learn
           # Remove the write-capable setup web service before obtaining the public hostname.
-          docker compose rm -s -f web
+          runtime remove_local elmo
 
       - name: Start a closed gateway and obtain an unpublished HTTPS hostname
         run: |
-          exec >/dev/null 2>&1
-          umask 077
+          source "$STATE/stage.sh" 2>/dev/null || {
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          }
+          tunnel_start() {
           cd "$STATE"
           curl -fsSL --retry 3 --max-time 90 \
             https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-amd64 -o cloudflared
@@ -735,11 +985,15 @@ jobs:
           else:
               raise SystemExit(1)
           PY
+          }
+          stage tunnel none tunnel_start
 
       - name: Verify the closed gate and the accepted Demo over real HTTPS
         run: |
-          exec >/dev/null 2>&1
-          umask 077
+          source "$STATE/stage.sh" 2>/dev/null || {
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          }
+          closed() {
           cd "$STATE"
           cat > check-https.py <<'PY'
           import http.client, json, secrets, sys, time
@@ -791,37 +1045,48 @@ jobs:
               raise SystemExit(1)
           PY
           python3 -I check-https.py closed
-          cd "$WORK"
-          PREVIEW_ORIGIN="$(cat "$STATE/url")" PREVIEW_ADMIN_KEY='' docker compose up -d --no-deps --no-build --force-recreate web-demo
-          python3 -I "$STATE/inventory.py" public
-          curl -fsS --retry 40 --retry-all-errors --retry-delay 2 --max-time 4 \
-            http://127.0.0.1:1518/api/health | jq -e '.status == "ok"'
+          }
+          stage https_closed none closed
+          runtime recreate_demo elmo
+          verify_https() {
+          health 1518 40
           cd "$STATE"
           touch verify
           python3 -I check-https.py verify
           node "$WORK/e2e/preview-browser.cjs" verify
           python3 -I check-https.py verify
+          }
+          stage https_verify elmo verify_https
 
       - name: Publish the verified URL and keep the preview open for one hour
         run: |
-          exec 3>&1 >/dev/null 2>&1
-          umask 077
+          source "$STATE/stage.sh" 2>/dev/null || {
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          }
+          publish() {
           cd "$STATE"
           python3 -I - <<'PY'
-          import os, time
+          import os, re, time
           from pathlib import Path
           now = time.monotonic()
           # Reserve time inside the job's 120 minutes for teardown and a terminal HTTPS probe.
           assert now - float(Path("start").read_text()) < 53 * 60
+          url = Path("url").read_text()
+          assert re.fullmatch(r"https://[a-z0-9-]+\.trycloudflare\.com",url)
           Path("deadline.new").write_text(str(now + 3600))
           Path("deadline.new").replace("deadline")
           with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
-              url = Path("url").read_text()
               summary.write(f"## Verified read-only Elmo Demo\n\n[Open the synthetic Demo]({url})\n\n"
                             "Local setup, Demo setup and 17 Demo cases passed. "
                             "Public HTTPS sign-in and gateway restrictions verified. Available for 60 minutes.\n")
           PY
-          echo "::notice title=Verified temporary Demo::$(cat url)" >&3
+          }
+          stage publish none publish
+          url="$(cat "$STATE/url" 2>/dev/null)"
+          [[ "$url" =~ ^https://[a-z0-9-]+\.trycloudflare\.com$ ]]
+          printf '::notice title=Verified temporary Demo::%s\n' "$url"
+          monitor() {
+          cd "$STATE"
           failures=0
           while true; do
             left="$(python3 -c 'import math,time; print(math.ceil(float(open("deadline").read())-time.monotonic()))')"
@@ -830,14 +1095,21 @@ jobs:
             if (( failures >= 3 )); then exit 1; fi
             sleep "$((left < 45 ? left : 45))"
           done
+          }
+          stage monitor none monitor
 
       - name: Close access and verify all temporary resources and the public endpoint
         if: always()
         run: |
-          exec 3>&1 >/dev/null 2>&1
+          umask 077
           echo 'TMPDIR=/tmp' >> "$GITHUB_ENV"
-          python3 -I - <<'PY'
-          import http.client, json, os, re, shutil, signal, socket, subprocess, time
+          # Cleanup also runs if bootstrap failed. Never depend on a writable log to close access.
+          log=/dev/null
+          if [[ -d "$RUNNER_TEMP/elmo-preview" && ! -L "$RUNNER_TEMP/elmo-preview" ]]; then
+            log="$(mktemp "$RUNNER_TEMP/elmo-preview/cleanup.XXXXXX" 2>/dev/null)" || log=/dev/null
+          fi
+          if python3 -I - 3>&1 2>/dev/null >"$log" 2>&1 <<'PY'
+          import hashlib, http.client, json, os, re, shutil, signal, socket, subprocess, time
           from pathlib import Path
           from urllib.parse import urlsplit
           temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
@@ -849,10 +1121,11 @@ jobs:
           def checked(label, fn):
               try:
                   fn()
-              except Exception:
-                  problems.append(label)
+              except Exception as ex:
+                  code = ex.returncode if isinstance(ex,subprocess.CalledProcessError) else 1
+                  problems.append((label, code if code > 0 else 128-code))
           def docker(*args):
-              return subprocess.check_output(["docker", *args], stderr=subprocess.DEVNULL, text=True).strip()
+              return subprocess.check_output(["docker", *args], text=True).strip()
           def require(condition):
               if not condition: raise RuntimeError("verification")
           url = (state / "url").read_text() if (state / "url").is_file() else ""
@@ -876,7 +1149,7 @@ jobs:
                       if not live(): break
                       time.sleep(.2)
               require(not live())
-          for service in ("tunnel", "gate", "relay"):
+          for service in ("tunnel", "gate"):
               checked("process-" + service, lambda s=service: stop(s))
           def remaining_processes():
               matches = []
@@ -899,22 +1172,32 @@ jobs:
                   time.sleep(1)
               require(not remaining_processes())
           checked("background-processes", children)
-          label = "label=com.docker.compose.project=" + project
-          install = "label=preview.run=" + project
+          label = "label=preview.run=" + project
           builder = project + "-builder"
           def remove_set(items, *args):
               for item in items.split():
                   docker(*args, item)
           def containers():
-              for f in (label, install):
-                  remove_set(docker("ps", "-aq", "--filter", f), "rm", "-f", "-v")
-                  require(not docker("ps", "-aq", "--filter", f))
+              remove_set(docker("ps", "-aq", "--filter", label), "rm", "-f", "-v")
+              require(not docker("ps", "-aq", "--filter", label))
           def volumes():
               remove_set(docker("volume", "ls", "-q", "--filter", label), "volume", "rm")
               require(not docker("volume", "ls", "-q", "--filter", label))
           def networks():
               remove_set(docker("network", "ls", "-q", "--filter", label), "network", "rm")
               require(not docker("network", "ls", "-q", "--filter", label))
+              bridge = "je" + hashlib.sha256(project.encode()).hexdigest()[:12]
+              require(not Path("/sys/class/net", bridge).exists())
+          def firewall():
+              if (state / "firewall-started").exists():
+                  subprocess.run(["python3","-I",str(state/"runtime.py"),"remove_firewall","none"],check=True)
+          def pg_image():
+              record = state / "pg-image"
+              if not record.exists(): return
+              tag = "postgres:18-alpine"
+              require(docker("image","inspect","--format","{{.Id}}",tag) == record.read_text())
+              docker("image","rm",tag)
+              require(not docker("image","ls","-q",tag))
           def build_resources():
               names = docker("buildx", "ls", "--format", "{{.Name}}").splitlines()
               if builder in names:
@@ -927,7 +1210,8 @@ jobs:
                   tag = project + "-" + target + ":local"
                   if docker("image", "ls", "-q", tag): docker("image", "rm", tag)
                   require(not docker("image", "ls", "-q", tag))
-          for label_name, fn in (("containers",containers),("volumes",volumes),("networks",networks),("builder",build_resources)):
+          for label_name, fn in (("containers",containers),("volumes",volumes),("networks",networks),
+                                 ("firewall",firewall),("pg-image",pg_image),("builder",build_resources)):
               checked(label_name, fn)
           def listeners():
               for port in (5432,1515,1518,18443,18444):
@@ -966,7 +1250,12 @@ jobs:
               raise RuntimeError("endpoint still reachable or teardown inconclusive")
           checked("https-withdrawal", terminal)
           if problems:
-              os.write(3, ("::error::Unverified cleanup: " + ", ".join(problems) + "\n").encode())
-              raise SystemExit(1)
-          os.write(3, b"Temporary resource cleanup verified.\n")
+              for label,code in problems:
+                  os.write(3,f"stage=cleanup_{label} db=none exit_code={code} class=CLEANUP_FAILED\n".encode())
+              raise SystemExit(problems[0][1])
           PY
+          then
+            printf 'stage=cleanup db=none exit_code=0 class=OK\n'
+          else
+            rc=$?; printf 'stage=cleanup db=none exit_code=%d class=CLEANUP_FAILED\n' "$rc"; exit "$rc"
+          fi
