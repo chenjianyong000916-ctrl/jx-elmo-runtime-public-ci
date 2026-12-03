@@ -229,6 +229,14 @@ jobs:
                             "dockerfile-inline": instructions, "target": name,
                             "tags": [f"{project}-{name}:local"], "output": ["type=docker"]}
                      for name in ("web", "migrate")}
+          # Run Drizzle in the installed workspace, with its config and migrations beside it.
+          lib_stage = ("FROM builder AS lib-deploy\n"
+                       "RUN --network=none pnpm --filter @workspace/lib deploy --legacy /deploy/lib\n\n")
+          old_migrate = ("FROM base AS migrate\nWORKDIR /app\n\n"
+                         "COPY --from=lib-deploy /deploy/lib ./\n")
+          assert instructions.count(lib_stage) == 1 and instructions.count(old_migrate) == 1
+          targets["migrate"]["dockerfile-inline"] = instructions.replace(lib_stage, "").replace(
+              old_migrate, "FROM builder AS migrate\nWORKDIR /app/packages/lib\n")
           (state / "bake.json").write_text(json.dumps({"target": targets}))
           PY
           run_stage builder_create docker buildx create --driver docker-container --name "$COMPOSE_PROJECT_NAME-builder"
