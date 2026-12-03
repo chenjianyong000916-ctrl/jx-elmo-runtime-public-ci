@@ -263,7 +263,7 @@ jobs:
             local name="$1" db="$2" rc log class=OK
             shift 2
             case "$name" in
-              configure|bridge|firewall|postgres|pg_ready|isolation|database|migrate_1|verify_1|migrate_2|verify_2|web_local|web_demo|inventory|local_health|demo_health|seed|seed_check|local_setup|demo_tests|revoke|learn|remove_local|tunnel|https_closed|recreate_demo|https_verify|publish|monitor) ;;
+              configure|bridge|firewall|postgres|pg_ready|isolation|postgres_dns|database|migrate_1|verify_1|migrate_2|verify_2|web_local|web_demo|inventory|local_health|demo_health|seed|seed_check|local_setup|demo_tests|revoke|learn|remove_local|tunnel|https_closed|recreate_demo|https_verify|publish|monitor) ;;
               *) return 64 ;;
             esac
             case "$db" in none|elmo|elmo_cloud|elmo_whitelabel) ;; *) return 64 ;; esac
@@ -409,7 +409,7 @@ jobs:
               return "postgres://postgres:postgres@postgres:5432/" + db
           def sql(db, statement):
               return docker("exec",pg,"psql","-XAt","-v","ON_ERROR_STOP=1","-U","postgres","-d",db,"-c",statement)
-          def create(service, tag, *extra):
+          def create(service, tag, *extra, command=()):
               check_firewall()
               name = project+"-"+service
               opts = []
@@ -419,7 +419,7 @@ jobs:
                   host, inside = ports[service]
                   opts += ["--publish",f"127.0.0.1:{host}:{inside}/tcp"]
               docker("create","--name",name,"--label",label,"--pull=never","--network",network,
-                     "--dns","127.0.0.1","--log-driver","none","--cap-drop","NET_RAW",*opts,*extra,tag)
+                     "--dns","127.0.0.11","--log-driver","none","--cap-drop","NET_RAW",*opts,*extra,tag,*command)
               row = inspect("container",name)
               assert row["Config"]["Image"] == tag and row["State"]["Status"] == "created"
               check_container(service,row,net(),running=False)
@@ -427,7 +427,7 @@ jobs:
           def check_container(service,row,bridge_net,running=True):
               host, info, cfg = row["HostConfig"],row["NetworkSettings"],row["Config"]
               assert cfg["Labels"]["preview.run"] == project and not host["Privileged"] and not host["PublishAllPorts"]
-              assert host["NetworkMode"] in (network,bridge_net["Id"]) and host["Dns"] == ["127.0.0.1"]
+              assert host["NetworkMode"] in (network,bridge_net["Id"]) and host["Dns"] == ["127.0.0.11"]
               assert all(host["Sysctls"].get(k) == v for k,v in sysctls.items())
               bindings = {}
               if service in ports:
@@ -525,6 +525,30 @@ jobs:
                   except BlockingIOError:
                       return
                   raise RuntimeError("container reached runner")
+          def postgres_dns_command():
+              bridge_net = net()
+              row = inspect("container",pg)
+              check_container("postgres",row,bridge_net)
+              expected = str(ipaddress.IPv4Address(row["NetworkSettings"]["Networks"][network]["IPAddress"]))
+              # Verify both the Docker DNS response and the lookup path the PostgreSQL client uses.
+              script = """
+                import assert from 'node:assert/strict';
+                import { lookup, Resolver } from 'node:dns/promises';
+                const expected = process.argv[1];
+                const resolver = new Resolver({timeout:1500, tries:1});
+                resolver.setServers(['127.0.0.11']);
+                assert.deepEqual(await resolver.resolve4('postgres'), [expected]);
+                assert.deepEqual(await lookup('postgres', {family:4, all:true}), [{address:expected, family:4}]);
+              """
+              return ("--input-type=module","-e",script,expected)
+          def postgres_dns():
+              name = create("dns-probe",project+"-migrate:local","--entrypoint","node",command=postgres_dns_command())
+              subprocess.run(["docker","start","-a",name],check=True,timeout=20)
+              row = inspect("container",name)
+              assert row["State"]["Status"] == "exited" and row["State"]["ExitCode"] == 0
+              check_container("dns-probe",row,net(),running=False)
+              docker("rm","-v",name)
+              inventory(("postgres",))
           def prepare(db):
               assert db in databases
               if db != "elmo":
@@ -592,6 +616,7 @@ jobs:
                             "-e","ADMIN_API_KEYS="+("" if public else "test-api-key-e2e"))
               docker("start",name)
               check_container(service,inspect("container",name),net())
+              subprocess.run(["docker","exec",name,"node",*postgres_dns_command()],check=True,timeout=20)
               if public: inventory(("postgres","web-demo"))
           def remove_local():
               docker("rm","-f","-v",project+"-web")
@@ -604,7 +629,7 @@ jobs:
               action, db = sys.argv[1:]
               actions = {
                   "bridge":create_bridge, "firewall":install_firewall, "remove_firewall":remove_firewall,
-                  "postgres":start_pg, "pg_ready":pg_ready, "isolation":isolation,
+                  "postgres":start_pg, "pg_ready":pg_ready, "isolation":isolation, "postgres_dns":postgres_dns,
                   "database":lambda:prepare(db), "migrate_1":lambda:migrate(db), "migrate_2":lambda:migrate(db),
                   "verify_1":lambda:verify(db,False), "verify_2":lambda:verify(db,True),
                   "web_local":lambda:start_web("web"), "web_demo":lambda:start_web("web-demo"),
@@ -629,6 +654,7 @@ jobs:
           source "$STATE/stage.sh" 2>/dev/null || {
             rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
           }
+          runtime postgres_dns elmo
           for db in elmo elmo_cloud elmo_whitelabel; do
             runtime database "$db"
             runtime migrate_1 "$db"
