@@ -287,6 +287,11 @@ jobs:
               rc=$?
               class=PRIVATE_LOG_FAILED
             fi
+            case "$name" in
+              web_create|web_start|web_state|web_dns|local_health)
+                (printf '%d\n' "$rc" 2>/dev/null > "$STATE/$name.exit") || :
+                ;;
+            esac
             (printf 'stage=%s db=%s exit_code=%d class=%s\n' "$name" "$db" "$rc" "$class") || :
             return "$rc"
           }
@@ -296,6 +301,18 @@ jobs:
             body="$(curl -fsS --retry "${2:-45}" --retry-all-errors --retry-delay 2 --max-time 4 \
               "http://127.0.0.1:$1/api/health")"
             jq -es 'length == 1 and .[0].status == "ok"' <<< "$body"
+          }
+          local_web_health() {
+            local http rc=0
+            http="$(curl -sS --fail-with-body --retry 45 --retry-all-errors --retry-delay 2 --max-time 4 \
+              --write-out '%{http_code}' --output "$STATE/web-health.body" http://127.0.0.1:1515/api/health)" || rc=$?
+            (printf '%d\n' "$rc" 2>/dev/null > "$STATE/web-health.curl") || :
+            if [[ "$http" =~ ^[1-5][0-9]{2}$ ]]; then
+              (printf '%s\n' "$http" 2>/dev/null > "$STATE/web-health.http") || :
+            fi
+            (( rc == 0 )) || return "$rc"
+            test "$http" = 200
+            jq -es 'length == 1 and .[0].status == "ok"' "$STATE/web-health.body"
           }
           SH
           then :
@@ -640,9 +657,61 @@ jobs:
               check_web_state(service)
               check_web_dns(service)
               if public: inventory(("postgres","web-demo"))
+          def read_diagnostic(path):
+              try:
+                  with path.open("rb") as data:
+                      return data.read(10 * 1024 * 1024)
+              except FileNotFoundError:
+                  return b""
+          def classify_web(phase, curl_code, http, info, command_log, web_log):
+              terminal = info.get("Status") in {"exited","dead"}
+              error = info.get("Error")
+              daemon = error.encode() if isinstance(error,str) else b""
+              command = (command_log + b"\n" + daemon).lower()
+              recent = web_log.lower() if terminal else b""
+              if info.get("OOMKilled") is True:
+                  return "OOM_KILLED"
+              if phase in {"web_create","web_start"} and re.search(rb"port is already allocated|address already in use",command):
+                  return "PORT_BIND_FAILED"
+              endpoint_end = rb"(?=[\s,;)'\"]|$)"
+              dns = rb"(?:getaddrinfo (?:enotfound|eai_again)|querya (?:enotfound|eai_again|etimeout|enodata)) postgres\.?" + endpoint_end
+              if re.search(dns,recent) or (phase == "web_dns" and
+                      re.search(dns + rb"|code: ['\"]err_assertion['\"]",command_log.lower())):
+                  return "DNS_RESOLUTION_FAILED"
+              if re.search(rb"missing required environment variables?:|database_url is required",recent):
+                  return "MISSING_ENVIRONMENT"
+              if re.search(rb"password authentication failed for user|database ping timed out after|connect econnrefused \S+:5432" + endpoint_end,recent):
+                  return "DATABASE_CONNECTION_FAILED"
+              if phase == "local_health" and curl_code == "22" and http == "503" and b"[health] database check failed:" in web_log.lower():
+                  return "DATABASE_CONNECTION_FAILED"
+              if re.search(rb"err_module_not_found|module_not_found|cannot find module|syntaxerror:|referenceerror:|fatal error:.*javascript heap out of memory",recent):
+                  return "NODE_STARTUP_FAILED"
+              if phase == "web_create":
+                  return "DOCKER_CREATE_FAILED"
+              if phase == "web_start":
+                  return "DOCKER_START_FAILED"
+              if terminal:
+                  return "WEB_PROCESS_EXITED"
+              if phase == "local_health":
+                  if curl_code == "28":
+                      return "HEALTH_TIMEOUT"
+                  if http != "UNKNOWN" and curl_code in {"0","22"}:
+                      return "HEALTH_HTTP_FAILED"
+              return "UNCLASSIFIED"
           def web_evidence():
               phase = (state/"web-phase").read_text().strip()
               assert phase in {"web_create","web_start","web_state","web_dns","local_health"}
+              rc = read_diagnostic(state/(phase+".exit")).decode("ascii",errors="ignore").strip()
+              if not re.fullmatch(r"[0-9]{1,3}",rc) or not 1 <= int(rc) <= 255:
+                  rc = "UNKNOWN"
+              http = read_diagnostic(state/"web-health.http").decode("ascii",errors="ignore").strip()
+              if phase != "local_health" or not re.fullmatch(r"[1-5][0-9]{2}",http):
+                  http = "UNKNOWN"
+              curl_code = read_diagnostic(state/"web-health.curl").decode("ascii",errors="ignore").strip()
+              if phase != "local_health" or not re.fullmatch(r"[0-9]{1,3}",curl_code) or int(curl_code) > 255:
+                  curl_code = "UNKNOWN"
+              phase_files = list(state.glob(phase+".elmo.*"))
+              command_log = read_diagnostic(phase_files[0]) if len(phase_files) == 1 else b""
               name = project+"-web"
               try:
                   snapshot = subprocess.run(["docker","container","inspect","--format","{{json .State}}",name],
@@ -652,15 +721,40 @@ jobs:
                   inspect_code, output, errors = 124, ex.stdout or b"", ex.stderr or b""
               with (state/"web-state.raw").open("xb") as raw:
                   raw.write(output + errors)
-              info = json.loads(output) if inspect_code == 0 else {}
-              with (state/"web-container.raw").open("xb") as log:
+              info = {}
+              presence = "UNKNOWN"
+              if inspect_code == 0:
                   try:
-                      logs_code = subprocess.run(["docker","logs","--tail","200",name],
-                                                 stdout=log,stderr=subprocess.STDOUT,timeout=15).returncode
+                      decoded = json.loads(output)
+                      if isinstance(decoded,dict):
+                          info, presence = decoded, "PRESENT"
+                  except (ValueError,UnicodeError):
+                      pass
+              elif phase == "web_create":
+                  # Confirm absence independently of Docker's error-message wording.
+                  try:
+                      listing = subprocess.run(
+                          ["docker","container","ls","-a","--filter","name=^/"+name+"$","--format","{{.Names}}"],
+                          capture_output=True,timeout=15)
+                      with (state/"web-state.raw").open("ab") as raw:
+                          raw.write(listing.stdout + listing.stderr)
+                      if listing.returncode == 0 and not listing.stdout.strip():
+                          presence = "CONTAINER_NOT_CREATED"
                   except subprocess.TimeoutExpired:
-                      logs_code = 124
+                      pass
+              logs_code, web_log = "SKIPPED", b""
+              if presence == "PRESENT":
+                  log_path = state/"web-container.raw"
+                  with log_path.open("xb") as log:
+                      try:
+                          logs_code = subprocess.run(["docker","logs","--tail","200",name],
+                                                     stdout=log,stderr=subprocess.STDOUT,timeout=15).returncode
+                      except subprocess.TimeoutExpired:
+                          logs_code = 124
+                  if logs_code == 0:
+                      web_log = read_diagnostic(log_path)
               status = info.get("Status")
-              if status not in {"created","running","paused","restarting","removing","exited","dead"}:
+              if status not in ("created","running","paused","restarting","removing","exited","dead"):
                   status = "UNKNOWN"
               code = info.get("ExitCode")
               if type(code) is not int or not 0 <= code <= 255:
@@ -669,21 +763,23 @@ jobs:
               error = info.get("Error")
               oom_label = str(oom).lower() if type(oom) is bool else "UNKNOWN"
               error_label = ("PRESENT" if error else "EMPTY") if isinstance(error,str) else "UNKNOWN"
-              error_class = "UNCLASSIFIED"
-              if oom is True:
-                  error_class = "OOM_KILLED"
-              elif isinstance(error,str) and error:
-                  if re.search(r"port is already allocated|address already in use",error,re.I):
-                      error_class = "PORT_BIND_FAILED"
-                  elif "OCI runtime create failed" in error:
-                      error_class = "OCI_CREATE_FAILED"
-                  else:
-                      error_class = "DOCKER_STATE_ERROR"
-              elif status in {"exited","dead"}:
-                  error_class = "WEB_PROCESS_EXITED"
-              evidence = (f"failed_stage={phase} status={status} container_exit_code={code} "
-                          f"oom_killed={oom_label} state_error={error_label} "
-                          f"inspect_exit_code={inspect_code} logs_exit_code={logs_code} error_class={error_class}")
+              category = classify_web(phase,curl_code,http,info,command_log,web_log)
+              hint = "NO_ALLOWLISTED_SIGNATURE"
+              if category == "UNCLASSIFIED":
+                  for token,label in ((b"connection refused","CONNECTION_REFUSED"),
+                                      (b"permission denied","PERMISSION_DENIED"),
+                                      (b"timeout","TIMEOUT_TEXT")):
+                      if token in command_log.lower():
+                          hint = label
+                          break
+              else:
+                  hint = "CLASSIFIED"
+              evidence = (f"failed_stage={phase} stage_exit_code={rc} curl_exit_code={curl_code} "
+                          f"http_status={http} container={presence} "
+                          f"status={status} container_exit_code={code} oom_killed={oom_label} state_error={error_label} "
+                          f"inspect_exit_code={inspect_code} logs_exit_code={logs_code} class={category} "
+                          f"phase_log={'PRESENT' if command_log else 'EMPTY_OR_MISSING'} "
+                          f"web_log={'PRESENT' if web_log else 'EMPTY_OR_UNAVAILABLE'} hint={hint}")
               (state/"web-evidence.summary").write_text(evidence+"\n")
           def remove_local():
               docker("rm","-f","-v",project+"-web")
@@ -743,7 +839,7 @@ jobs:
             runtime "$phase" elmo
           done
           printf '%s\n' local_health > "$STATE/web-phase"
-          stage local_health elmo health 1515
+          stage local_health elmo local_web_health
 
       - name: Capture bounded Local Web failure evidence
         if: failure() && steps.local_web.outcome == 'failure'
@@ -752,7 +848,7 @@ jobs:
             rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
           }
           runtime web_evidence elmo
-          grep -xE 'failed_stage=(web_create|web_start|web_state|web_dns|local_health) status=(created|running|paused|restarting|removing|exited|dead|UNKNOWN) container_exit_code=([0-9]+|UNKNOWN) oom_killed=(true|false|UNKNOWN) state_error=(PRESENT|EMPTY|UNKNOWN) inspect_exit_code=-?[0-9]+ logs_exit_code=-?[0-9]+ error_class=(UNCLASSIFIED|OOM_KILLED|PORT_BIND_FAILED|OCI_CREATE_FAILED|DOCKER_STATE_ERROR|WEB_PROCESS_EXITED)' "$STATE/web-evidence.summary"
+          grep -xE 'failed_stage=(web_create|web_start|web_state|web_dns|local_health) stage_exit_code=([0-9]+|UNKNOWN) curl_exit_code=([0-9]+|UNKNOWN) http_status=([1-5][0-9]{2}|UNKNOWN) container=(PRESENT|CONTAINER_NOT_CREATED|UNKNOWN) status=(created|running|paused|restarting|removing|exited|dead|UNKNOWN) container_exit_code=([0-9]+|UNKNOWN) oom_killed=(true|false|UNKNOWN) state_error=(PRESENT|EMPTY|UNKNOWN) inspect_exit_code=-?[0-9]+ logs_exit_code=(-?[0-9]+|SKIPPED) class=(DOCKER_CREATE_FAILED|DOCKER_START_FAILED|NODE_STARTUP_FAILED|MISSING_ENVIRONMENT|DATABASE_CONNECTION_FAILED|DNS_RESOLUTION_FAILED|OOM_KILLED|PORT_BIND_FAILED|HEALTH_HTTP_FAILED|HEALTH_TIMEOUT|WEB_PROCESS_EXITED|UNCLASSIFIED) phase_log=(PRESENT|EMPTY_OR_MISSING) web_log=(PRESENT|EMPTY_OR_UNAVAILABLE) hint=(NO_ALLOWLISTED_SIGNATURE|CONNECTION_REFUSED|PERMISSION_DENIED|TIMEOUT_TEXT|CLASSIFIED)' "$STATE/web-evidence.summary"
 
       - name: Start Demo Web for an explicitly requested preview
         if: inputs.run_mode == 'preview'
