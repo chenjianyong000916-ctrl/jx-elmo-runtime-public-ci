@@ -669,14 +669,78 @@ jobs:
             } finally { await db.end(); }
           }
           JS
-          env -u DATABASE_URL node node_modules/tsx/dist/cli.mjs seed.ts
+          printf '%s' "$CLUSTER_ID" > "$STATE/seed-cluster"
+          sha256sum seed.ts > "$STATE/seed.sha256"
+          # Adapt only the two frozen SQL literals; keep the original seed and bindings intact.
+          python3 -I - <<'PY'
+          from pathlib import Path
+          source = Path("seed.ts").read_bytes()
+          templates = (
+              b"`INSERT INTO reports (id, brand_name, brand_website, status, progress, raw_output, created_at, completed_at, updated_at)\n"
+              b"       VALUES ($1, $2, $3, 'completed', 100, $4, NOW(), NOW(), NOW())`",
+              b"`INSERT INTO reports (id, brand_name, brand_website, status, progress, created_at, updated_at)\n"
+              b"         VALUES ($1, $2, $3, $4, $5, NOW(), NOW())`",
+          )
+          assert source.count(b"INSERT INTO reports") == 2 and all(source.count(t) == 1 for t in templates)
+          preview = source
+          for t in templates:
+              legacy = t.replace(b"(id, ", b"(scope_kind, id, ", 1).replace(b"VALUES ($1, ", b"VALUES ('legacy', $1, ", 1)
+              preview = preview.replace(t, legacy, 1)
+          with Path("seed.preview.ts").open("xb") as out:
+              out.write(preview)
+          PY
+          env -u DATABASE_URL node node_modules/tsx/dist/cli.mjs seed.preview.ts
+          sha256sum --check --status "$STATE/seed.sha256"
           }
           stage seed none seed
           check_seed() {
-            local result
-            result="$(docker exec "$COMPOSE_PROJECT_NAME-postgres" psql -XAt -v ON_ERROR_STOP=1 -U postgres -d "$1" \
-              -c "select (exists(select 1 from brands where id='default') and exists(select 1 from prompts where brand_id='default'))::int")"
-            test "$result" = 1
+          cd "$WORK/e2e"
+          node --input-type=module - "$1" <<'JS'
+          import pg from 'pg';
+          import assert from 'node:assert/strict';
+          import { randomUUID, createHash } from 'node:crypto';
+          import { readFileSync } from 'node:fs';
+          const database = process.argv[2];
+          const cluster = readFileSync(process.env.STATE + '/seed-cluster','utf8');
+          const db = new pg.Client({host:'localhost',port:5432,user:'postgres',password:'postgres',database});
+          await db.connect();
+          try {
+            const {rows: identity} = await db.query(`SELECT current_database() AS db, system_identifier::text AS id,
+              EXISTS (SELECT 1 FROM public.brands WHERE id='default') AND
+              EXISTS (SELECT 1 FROM public.prompts WHERE brand_id='default') AS seeded
+              FROM pg_control_system()`);
+            assert.deepEqual(identity, [{db:database,id:cluster,seeded:true}]);
+            await db.query('BEGIN');
+            const {rows: fixtures} = await db.query(`SELECT id, status::text AS status, scope_kind,
+              organization_id IS NULL AND brand_id IS NULL AND operation_id IS NULL AND request_key IS NULL
+              AND request_hash IS NULL AND config_version IS NULL AND manual_prompts IS NULL AS unowned
+              FROM public.reports ORDER BY id`);
+            const expected = [
+              ['00000000-0000-4000-8000-300000000001','completed'],
+              ['00000000-0000-4000-8000-300000000002','pending'],
+              ['00000000-0000-4000-8000-300000000003','processing'],
+              ['00000000-0000-4000-8000-300000000004','failed'],
+            ];
+            assert.deepEqual(fixtures, expected.map(([id,status]) => ({id,status,scope_kind:'legacy',unowned:true})));
+            const {rows: checks} = await db.query(`SELECT convalidated AND conenforced AS valid FROM pg_catalog.pg_constraint
+              WHERE conrelid='public.reports'::regclass AND conname='reports_scope_check' AND contype='c'`);
+            assert.deepEqual(checks, [{valid:true}]);
+            const id = randomUUID(), key = 'preview-' + randomUUID();
+            const {rows: inserted} = await db.query(`INSERT INTO public.reports
+              (id, brand_name, brand_website, organization_id, brand_id, operation_id, request_key, request_hash, config_version, manual_prompts)
+              SELECT $1::uuid, b.name, b.website, o.id, b.id, $2::uuid, $3, $4, 1, ARRAY['Synthetic scope check']
+              FROM public.brands b JOIN public.organization o ON o.id=b.organization_id
+              WHERE o.id='default' AND b.id='default'
+              RETURNING scope_kind`, [id, randomUUID(), key, createHash('sha256').update(key).digest('hex')]);
+            assert.deepEqual(inserted, [{scope_kind:'tenant'}]);
+            await db.query('ROLLBACK');
+            const {rows: residue} = await db.query('SELECT id FROM public.reports WHERE id=$1::uuid OR request_key=$2', [id,key]);
+            assert.deepEqual(residue, []);
+          } finally {
+            // Disconnect also rolls back an open transaction if a query or assertion failed.
+            await db.end();
+          }
+          JS
           }
           for db in elmo elmo_cloud elmo_whitelabel; do stage seed_check "$db" check_seed "$db"; done
           local_setup() {
