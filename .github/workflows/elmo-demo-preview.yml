@@ -122,12 +122,43 @@ jobs:
         run: |
           exec 3>&1 >/dev/null 2>&1
           umask 077
+          collect_failed_vertices() {
+            LC_ALL=C awk -v target="$2" -v output="$1.failed" '
+              NR == FNR {
+                if ($0 ~ /^#[0-9]+ \[[a-z-]+( [a-z-]+)?( [0-9]+\/[0-9]+)?\]( |$)/) {
+                  vertex = $0
+                  sub(/^#[0-9]+ \[/, "", vertex)
+                  sub(/\].*$/, "", vertex)
+                  sub(/ [0-9]+\/[0-9]+$/, "", vertex)
+                  count = split(vertex, names, " ")
+                  if (count == 2 && names[1] != target) next
+                  vertex = names[count]
+                  if (vertex ~ /^(base|deps|builder|web-build|lib-deploy|web|migrate|internal)$/)
+                    stages[$1] = vertex
+                }
+                if ($0 ~ /^#[0-9]+ exporting /) stages[$1] = "export"
+                if ($0 ~ /^#[0-9]+ ERROR: / && ($1 in stages)) {
+                  errors[$1] = 1
+                  vertex = stages[$1]
+                  if (failed == "") failed = vertex
+                  else if (failed != vertex) failed = "MULTIPLE"
+                }
+                next
+              }
+              $1 in errors { print > output }
+              END { print failed == "" ? "UNKNOWN" : failed }
+            ' "$1" "$1"
+          }
           run_stage() {
-            local stage=$1 target=none log rc=0 class=OK label pattern
+            local stage=$1 target=none log diagnostic rc=0 class=OK label pattern vertex=none
             shift
             case "$stage" in
               config_generate|builder_create|builder_remove) ;;
-              bake) target=web,migrate ;;
+              bake)
+                target=$1
+                shift
+                case "$target" in web|migrate) ;; *) return 64 ;; esac
+                ;;
               *) return 64 ;;
             esac
 
@@ -141,9 +172,22 @@ jobs:
 
             if (( rc != 0 )); then
               class=UNCLASSIFIED
+              if [[ "$stage" == bake ]]; then vertex=UNKNOWN; fi
               if [[ -n "$log" ]]; then
+                diagnostic=$log
+                if [[ "$stage" == bake ]]; then
+                  diagnostic=$log.failed
+                  if ! { : >"$diagnostic" && vertex=$(collect_failed_vertices "$log" "$target" 3>&-); }; then
+                    vertex=UNKNOWN
+                    diagnostic=/dev/null
+                  fi
+                  case "$vertex" in
+                    base|deps|builder|web-build|lib-deploy|web|migrate|internal|export|MULTIPLE|UNKNOWN) ;;
+                    *) vertex=UNKNOWN ;;
+                  esac
+                fi
                 while IFS=' ' read -r label pattern; do
-                  if LC_ALL=C grep -aEiq -- "$pattern" "$log"; then
+                  if LC_ALL=C grep -aEiq -- "$pattern" "$diagnostic"; then
                     class=$label
                     break
                   elif [[ $? != 1 ]]; then
@@ -153,16 +197,17 @@ jobs:
           NO_SPACE no space left on device
           NODE_HEAP_OOM fatal error:.*javascript heap out of memory
           OOM_KILLED out of memory: killed process [0-9]+([[:space:](]|$)|(^|[^[:alnum:]_])"?oomkilled"?[[:space:]]*:[[:space:]]*true([[:space:],}]|$)
-          FROZEN_LOCKFILE err_pnpm_(outdated_lockfile|lockfile_config_mismatch|frozen_lockfile_with_outdated_lockfile)([^[:alnum:]_]|$)
+          FROZEN_LOCKFILE (^|[^[:alnum:]_])err_pnpm_(outdated_lockfile|lockfile_config_mismatch|frozen_lockfile_with_outdated_lockfile)([^[:alnum:]_]|$)
           COREPACK_FAILURE corepack: (command )?not found|network access disabled by the environment; can't reach https?://
           NATIVE_BINDING_MISSING cannot find native binding|cannot find module ['"]?@(rollup/rollup-|rolldown/binding-)[[:alnum:]_-]+
-          OFFLINE_PACKAGE_MISSING err_pnpm_no_offline_(tarball|meta)([^[:alnum:]_]|$)
+          OFFLINE_PACKAGE_MISSING (^|[^[:alnum:]_])err_pnpm_no_offline_(tarball|meta)([^[:alnum:]_]|$)
           BAKE_CONFIG_ERROR failed to (parse|read) (the )?bake (file|definition)
           NAMED_CONTEXT_ERROR unknown named (build )?context|named (build )?context ['"]?[^[:space:]]+['"]? (was )?not found
           BUILD_CLASSES
               fi
             fi
-            (printf 'stage=%s target=%s exit_code=%d class=%s\n' "$stage" "$target" "$rc" "$class" >&3) || :
+            (printf 'stage=%s target=%s build_stage=%s exit_code=%d class=%s\n' \
+              "$stage" "$target" "$vertex" "$rc" "$class" >&3) || :
             return "$rc"
           }
           # Derive the two original targets from the frozen PUBLIC Dockerfile.
@@ -176,8 +221,7 @@ jobs:
           base, builder = (public / "docker/Dockerfile").read_text().split("FROM base AS builder\n")
           assert base.count("RUN pnpm install --frozen-lockfile\n") == 1
           base = base.replace("\nCOPY ", "\nCOPY --from=pristine ")
-          base = base.replace("RUN pnpm install --frozen-lockfile\n",
-                              "RUN pnpm install --frozen-lockfile --ignore-scripts\n")
+          # Honor frozen upstream allowBuilds while only public manifests are present.
           # The installed store and Corepack binary remain available to offline deploy.
           instructions = base + "FROM deps AS builder\nENV npm_config_offline=true COREPACK_ENABLE_NETWORK=0\n" + builder.replace("\nRUN ", "\nRUN --network=none ")
           project = os.environ["COMPOSE_PROJECT_NAME"]
@@ -189,8 +233,17 @@ jobs:
           PY
           run_stage builder_create docker buildx create --driver docker-container --name "$COMPOSE_PROJECT_NAME-builder"
           cd "$RUNNER_TEMP/elmo-b1"
-          BUILDX_NO_DEFAULT_ATTESTATIONS=1 run_stage bake docker buildx bake --builder "$COMPOSE_PROJECT_NAME-builder" \
-            --file "$STATE/bake.json" --no-cache web migrate
+          build_rc=0
+          for target in web migrate; do
+            if BUILDX_NO_DEFAULT_ATTESTATIONS=1 run_stage bake "$target" docker buildx bake \
+              --builder "$COMPOSE_PROJECT_NAME-builder" --file "$STATE/bake.json" --progress=plain --no-cache "$target"; then
+              continue
+            else
+              rc=$?
+              if (( build_rc == 0 )); then build_rc=$rc; fi
+            fi
+          done
+          if (( build_rc != 0 )); then exit "$build_rc"; fi
           run_stage builder_remove docker buildx rm "$COMPOSE_PROJECT_NAME-builder"
 
       - name: Generate disposable configuration on an internal network without Docker port publication
