@@ -2,6 +2,15 @@ name: Elmo Temporary Read-only Demo Preview
 
 on:
   workflow_dispatch:
+    inputs:
+      run_mode:
+        description: Stop at local Web health, or explicitly request the full preview
+        type: choice
+        required: true
+        default: web-start
+        options:
+          - web-start
+          - preview
 
 permissions: {}
 
@@ -263,7 +272,7 @@ jobs:
             local name="$1" db="$2" rc log class=OK
             shift 2
             case "$name" in
-              configure|bridge|firewall|postgres|pg_ready|isolation|postgres_dns|database|migrate_1|verify_1|migrate_2|verify_2|web_local|web_demo|inventory|local_health|demo_health|seed|seed_check|local_setup|demo_tests|revoke|learn|remove_local|tunnel|https_closed|recreate_demo|https_verify|publish|monitor) ;;
+              configure|bridge|firewall|postgres|pg_ready|isolation|postgres_dns|database|migrate_1|verify_1|migrate_2|verify_2|web_create|web_start|web_state|web_dns|web_evidence|web_demo|inventory|local_health|demo_health|seed|seed_check|local_setup|demo_tests|revoke|learn|remove_local|tunnel|https_closed|recreate_demo|https_verify|publish|monitor) ;;
               *) return 64 ;;
             esac
             case "$db" in none|elmo|elmo_cloud|elmo_whitelabel) ;; *) return 64 ;; esac
@@ -418,8 +427,12 @@ jobs:
               if service in ports:
                   host, inside = ports[service]
                   opts += ["--publish",f"127.0.0.1:{host}:{inside}/tcp"]
+              logs = ["--log-driver","none"]
+              if service == "web":
+                  logs = ["--log-driver","local","--log-opt","max-size=10m","--log-opt","max-file=1",
+                          "--log-opt","compress=false"]
               docker("create","--name",name,"--label",label,"--pull=never","--network",network,
-                     "--dns","127.0.0.11","--log-driver","none","--cap-drop","NET_RAW",*opts,*extra,tag,*command)
+                     "--dns","127.0.0.11",*logs,"--cap-drop","NET_RAW",*opts,*extra,tag,*command)
               row = inspect("container",name)
               assert row["Config"]["Image"] == tag and row["State"]["Status"] == "created"
               check_container(service,row,net(),running=False)
@@ -428,6 +441,10 @@ jobs:
               host, info, cfg = row["HostConfig"],row["NetworkSettings"],row["Config"]
               assert cfg["Labels"]["preview.run"] == project and not host["Privileged"] and not host["PublishAllPorts"]
               assert host["NetworkMode"] in (network,bridge_net["Id"]) and host["Dns"] == ["127.0.0.11"]
+              if service == "web":
+                  assert host["LogConfig"]["Type"] == "local"
+                  assert all(host["LogConfig"]["Config"].get(k) == v for k,v in
+                             {"max-size":"10m","max-file":"1","compress":"false"}.items())
               assert all(host["Sysctls"].get(k) == v for k,v in sysctls.items())
               bindings = {}
               if service in ports:
@@ -604,20 +621,70 @@ jobs:
                   assert json.loads(record.read_text()) == rows
               else:
                   with record.open("x") as out: json.dump(rows,out)
-          def start_web(service,public=False):
+          def create_web(service,public=False):
               origin = (state / "url").read_text() if public else f"http://localhost:{ports[service][0]}"
               if public:
                   assert re.fullmatch(r"https://[a-z0-9-]+\.trycloudflare\.com",origin)
                   docker("rm","-f","-v",project+"-web-demo")
                   inventory(("postgres",))
               mode = "demo" if service == "web-demo" else "local"
-              name = create(service,project+"-web:local","--env-file",str(work/"e2e/.elmo/.env"),
+              return create(service,project+"-web:local","--env-file",str(work/"e2e/.elmo/.env"),
                             "-e","DEPLOYMENT_MODE="+mode,"-e","APP_URL="+origin,"-e","VITE_APP_URL="+origin,
                             "-e","ADMIN_API_KEYS="+("" if public else "test-api-key-e2e"))
-              docker("start",name)
-              check_container(service,inspect("container",name),net())
-              subprocess.run(["docker","exec",name,"node",*postgres_dns_command()],check=True,timeout=20)
+          def check_web_state(service):
+              check_container(service,inspect("container",project+"-"+service),net())
+          def check_web_dns(service):
+              subprocess.run(["docker","exec",project+"-"+service,"node",*postgres_dns_command()],check=True,timeout=20)
+          def start_web(service,public=False):
+              docker("start",create_web(service,public))
+              check_web_state(service)
+              check_web_dns(service)
               if public: inventory(("postgres","web-demo"))
+          def web_evidence():
+              phase = (state/"web-phase").read_text().strip()
+              assert phase in {"web_create","web_start","web_state","web_dns","local_health"}
+              name = project+"-web"
+              try:
+                  snapshot = subprocess.run(["docker","container","inspect","--format","{{json .State}}",name],
+                                            capture_output=True,timeout=15)
+                  inspect_code, output, errors = snapshot.returncode, snapshot.stdout, snapshot.stderr
+              except subprocess.TimeoutExpired as ex:
+                  inspect_code, output, errors = 124, ex.stdout or b"", ex.stderr or b""
+              with (state/"web-state.raw").open("xb") as raw:
+                  raw.write(output + errors)
+              info = json.loads(output) if inspect_code == 0 else {}
+              with (state/"web-container.raw").open("xb") as log:
+                  try:
+                      logs_code = subprocess.run(["docker","logs","--tail","200",name],
+                                                 stdout=log,stderr=subprocess.STDOUT,timeout=15).returncode
+                  except subprocess.TimeoutExpired:
+                      logs_code = 124
+              status = info.get("Status")
+              if status not in {"created","running","paused","restarting","removing","exited","dead"}:
+                  status = "UNKNOWN"
+              code = info.get("ExitCode")
+              if type(code) is not int or not 0 <= code <= 255:
+                  code = "UNKNOWN"
+              oom = info.get("OOMKilled")
+              error = info.get("Error")
+              oom_label = str(oom).lower() if type(oom) is bool else "UNKNOWN"
+              error_label = ("PRESENT" if error else "EMPTY") if isinstance(error,str) else "UNKNOWN"
+              error_class = "UNCLASSIFIED"
+              if oom is True:
+                  error_class = "OOM_KILLED"
+              elif isinstance(error,str) and error:
+                  if re.search(r"port is already allocated|address already in use",error,re.I):
+                      error_class = "PORT_BIND_FAILED"
+                  elif "OCI runtime create failed" in error:
+                      error_class = "OCI_CREATE_FAILED"
+                  else:
+                      error_class = "DOCKER_STATE_ERROR"
+              elif status in {"exited","dead"}:
+                  error_class = "WEB_PROCESS_EXITED"
+              evidence = (f"failed_stage={phase} status={status} container_exit_code={code} "
+                          f"oom_killed={oom_label} state_error={error_label} "
+                          f"inspect_exit_code={inspect_code} logs_exit_code={logs_code} error_class={error_class}")
+              (state/"web-evidence.summary").write_text(evidence+"\n")
           def remove_local():
               docker("rm","-f","-v",project+"-web")
               inventory(("postgres","web-demo"))
@@ -632,7 +699,9 @@ jobs:
                   "postgres":start_pg, "pg_ready":pg_ready, "isolation":isolation, "postgres_dns":postgres_dns,
                   "database":lambda:prepare(db), "migrate_1":lambda:migrate(db), "migrate_2":lambda:migrate(db),
                   "verify_1":lambda:verify(db,False), "verify_2":lambda:verify(db,True),
-                  "web_local":lambda:start_web("web"), "web_demo":lambda:start_web("web-demo"),
+                  "web_create":lambda:create_web("web"), "web_start":lambda:docker("start",project+"-web"),
+                  "web_state":lambda:check_web_state("web"), "web_dns":lambda:check_web_dns("web"),
+                  "web_evidence":web_evidence, "web_demo":lambda:start_web("web-demo"),
                   "inventory":lambda:inventory(("postgres","web","web-demo")), "remove_local":remove_local,
                   "recreate_demo":lambda:start_web("web-demo",public=True),
               }
@@ -649,7 +718,7 @@ jobs:
           runtime pg_ready elmo
           runtime isolation none
 
-      - name: Migrate each fresh database twice before starting the loopback web services
+      - name: Migrate each fresh database twice before starting Web
         run: |
           source "$STATE/stage.sh" 2>/dev/null || {
             rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
@@ -662,13 +731,41 @@ jobs:
             runtime migrate_2 "$db"
             runtime verify_2 "$db"
           done
-          runtime web_local elmo
+      - name: Diagnose Local Web startup and PostgreSQL health
+        id: local_web
+        run: |
+          source "$STATE/stage.sh" 2>/dev/null || {
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          }
+          umask 077
+          for phase in web_create web_start web_state web_dns; do
+            printf '%s\n' "$phase" > "$STATE/web-phase"
+            runtime "$phase" elmo
+          done
+          printf '%s\n' local_health > "$STATE/web-phase"
           stage local_health elmo health 1515
+
+      - name: Capture bounded Local Web failure evidence
+        if: failure() && steps.local_web.outcome == 'failure'
+        run: |
+          source "$STATE/stage.sh" 2>/dev/null || {
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          }
+          runtime web_evidence elmo
+          grep -xE 'failed_stage=(web_create|web_start|web_state|web_dns|local_health) status=(created|running|paused|restarting|removing|exited|dead|UNKNOWN) container_exit_code=([0-9]+|UNKNOWN) oom_killed=(true|false|UNKNOWN) state_error=(PRESENT|EMPTY|UNKNOWN) inspect_exit_code=-?[0-9]+ logs_exit_code=-?[0-9]+ error_class=(UNCLASSIFIED|OOM_KILLED|PORT_BIND_FAILED|OCI_CREATE_FAILED|DOCKER_STATE_ERROR|WEB_PROCESS_EXITED)' "$STATE/web-evidence.summary"
+
+      - name: Start Demo Web for an explicitly requested preview
+        if: inputs.run_mode == 'preview'
+        run: |
+          source "$STATE/stage.sh" 2>/dev/null || {
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          }
           runtime web_demo elmo
           stage demo_health elmo health 1518
           runtime inventory none
 
       - name: Seed all three synthetic databases and run local setup plus the exact 17 Demo cases
+        if: inputs.run_mode == 'preview'
         run: |
           source "$STATE/stage.sh" 2>/dev/null || {
             rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
@@ -823,6 +920,7 @@ jobs:
           stage revoke elmo revoke
 
       - name: Record the synthetic visitor's read routes and browser assets before starting a tunnel
+        if: inputs.run_mode == 'preview'
         run: |
           source "$STATE/stage.sh" 2>/dev/null || {
             rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
@@ -912,6 +1010,7 @@ jobs:
           runtime remove_local elmo
 
       - name: Start a closed gateway and obtain an unpublished HTTPS hostname
+        if: inputs.run_mode == 'preview'
         run: |
           source "$STATE/stage.sh" 2>/dev/null || {
             rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
@@ -1079,6 +1178,7 @@ jobs:
           stage tunnel none tunnel_start
 
       - name: Verify the closed gate and the accepted Demo over real HTTPS
+        if: inputs.run_mode == 'preview'
         run: |
           source "$STATE/stage.sh" 2>/dev/null || {
             rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
@@ -1149,6 +1249,7 @@ jobs:
           stage https_verify elmo verify_https
 
       - name: Publish the verified URL and keep the preview open for one hour
+        if: inputs.run_mode == 'preview'
         run: |
           source "$STATE/stage.sh" 2>/dev/null || {
             rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
