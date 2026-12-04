@@ -639,7 +639,7 @@ jobs:
                   assert json.loads(record.read_text()) == rows
               else:
                   with record.open("x") as out: json.dump(rows,out)
-          def create_web(service,public=False,diagnostic_trace=False):
+          def create_web(service,public=False,diagnostic_trace=False,probe_host=None):
               origin = (state / "url").read_text() if public else f"http://localhost:{ports[service][0]}"
               if public:
                   assert re.fullmatch(r"https://[a-z0-9-]+\.trycloudflare\.com",origin)
@@ -647,9 +647,18 @@ jobs:
                   inventory(("postgres",))
               mode = "demo" if service == "web-demo" else "local"
               trace = ("-e","NODE_OPTIONS=--trace-exit --trace-uncaught") if diagnostic_trace else ()
-              return create(service,project+"-web:local","--env-file",str(work/"e2e/.elmo/.env"),
+              probe = probe_host is not None
+              if probe:
+                  assert diagnostic_trace and service == "web" and not public and probe_host
+              extra = ("--entrypoint","/bin/sleep","--hostname",probe_host) if probe else ()
+              name = create("entry-probe" if probe else service,project+"-web:local",*extra,
+                            "--env-file",str(work/"e2e/.elmo/.env"),
                             "-e","DEPLOYMENT_MODE="+mode,"-e","APP_URL="+origin,"-e","VITE_APP_URL="+origin,
-                            "-e","ADMIN_API_KEYS="+("" if public else "test-api-key-e2e"),*trace)
+                            "-e","ADMIN_API_KEYS="+("" if public else "test-api-key-e2e"),*trace,
+                            command=("300",) if probe else ())
+              if diagnostic_trace:
+                  assert inspect("container",name)["Config"]["User"] == "elmo"
+              return name
           def check_web_state(service):
               check_container(service,inspect("container",project+"-"+service),net())
           def check_web_dns(service):
@@ -968,7 +977,8 @@ jobs:
             rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
           }
           runtime postgres_dns elmo
-          for db in elmo elmo_cloud elmo_whitelabel; do
+          # Only local Web is permitted by the protected dispatch guard.
+          for db in elmo; do
             runtime database "$db"
             runtime migrate_1 "$db"
             runtime verify_1 "$db"
@@ -992,6 +1002,7 @@ jobs:
           stage local_health elmo local_web_health
 
       - name: Capture bounded Local Web failure evidence
+        id: original_evidence
         if: failure() && steps.local_web.outcome == 'failure'
         run: |
           source "$STATE/stage.sh" 2>/dev/null || {
@@ -1002,6 +1013,251 @@ jobs:
           grep -xE 'web_runtime entrypoint=(MATCH|MISMATCH|UNKNOWN) cmd=(MATCH|MISMATCH|UNKNOWN) error_name=(SyntaxError|TypeError|ReferenceError|RangeError|AggregateError|Error|UNKNOWN) error_code=(ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_DLOPEN_FAILED|ERR_INVALID_ARG_VALUE|ERR_INVALID_URL|ERR_OSSL_EVP_UNSUPPORTED|EACCES|ENOENT|EINVAL|EADDRINUSE|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|28P01|3D000|42P01|42501|57P03|UNKNOWN) category=(LAUNCH_CONFIG_MISMATCH|MISSING_ENVIRONMENT|SHELL_ENTRYPOINT_FAILED|NATIVE_LIBRARY_FAILED|DATABASE_INITIALIZATION_FAILED|RUNTIME_CONFIG_INVALID|NODE_STARTUP_FAILED|UNCLASSIFIED) markers=(EXCEPTION|STACK|NODE|NITRO|SHELL|POSTGRES|OTHER_TEXT|NO_LOG)(,(EXCEPTION|STACK|NODE|NITRO|SHELL|POSTGRES))* log_shape=(NONE|ONE|FEW|MANY) fingerprint=[0-9a-f]{24}' "$STATE/web-runtime.summary"
           grep -xE 'required_env DATABASE_URL=(PRESENT|MISSING|UNKNOWN) BETTER_AUTH_SECRET=(PRESENT|MISSING|UNKNOWN) SCRAPE_TARGETS=(PRESENT|MISSING|UNKNOWN) ELMO_ENCRYPTION_KEY=(PRESENT|MISSING|UNKNOWN) DEPLOYMENT_MODE=(PRESENT|MISSING|UNKNOWN)' "$STATE/web-runtime.summary"
           grep -xE 'web_trace node_runtime=(v[0-9]{1,3}\.[0-9]{1,3}\.[0-9]{1,3}|UNKNOWN) exit_trace=(NODE_EXIT_CALL_STACK|NODE_EXIT_NOTICE|NO_NODE_EXIT_NOTICE|UNAVAILABLE) component=(ENTRYPOINT|NITRO_ENTRY|BUNDLED_CHUNK|NITRO_RUNTIME|SRVX|H3|PG|NODE_INTERNAL|UNKNOWN) line=([0-9]{1,7}|UNKNOWN) column=([0-9]{1,7}|UNKNOWN)' "$STATE/web-trace.summary"
+
+      - name: Compare the original Web launch with same-user entrypoint controls
+        if: ${{ !cancelled() && inputs.run_mode == 'web-start' && (steps.local_web.outcome == 'failure' || steps.local_web.outcome == 'success') }}
+        timeout-minutes: 6
+        env:
+          LOCAL_WEB_OUTCOME: ${{ steps.local_web.outcome }}
+          ORIGINAL_EVIDENCE: ${{ steps.original_evidence.outcome }}
+        run: |
+          umask 077
+          raw="$(mktemp "$STATE/entry-probe.XXXXXX" 2>/dev/null)" || exit 1
+          python3 -I - 3>&1 >"$raw" 2>&1 <<'PY'
+          import hashlib, io, os, re, runpy, subprocess, tarfile
+          from pathlib import Path
+
+          def classify(ok, rc, original, through, version, syntax, runtime):
+              # Require matching shell-open failures on the real CMD and version-only control.
+              denied = rb"""(?:/bin/)?sh: (?:can't|cannot) open ['"]?/entrypoint\.sh['"]?: [Pp]ermission denied"""
+              if (rc["original"] == rc["through"] == 2 and re.fullmatch(denied, original.strip())
+                  and original.strip() == through.strip() and ok["entry_exec"] and not ok["entry_read"]
+                  and ok["bytes_match"] and ok["version"] and ok["stdin_control"]):
+                  return "ENTRYPOINT_READ_DENIED"
+              if not ok["cwd"]: return "WORKDIR_INVALID"
+              if not ok["entry_exists"] or not ok["entry_exec"]: return "ENTRYPOINT_EXEC_FAILED"
+              if not ok["entry_read"]: return "USER_PERMISSION_FAILED"
+              if rc["syntax"] and b"syntax error" in syntax.lower(): return "ENTRYPOINT_SYNTAX_FAILED"
+              if not ok["node_path"]: return "NODE_NOT_FOUND"
+              if not ok["node_exec"]: return "NODE_EXEC_FAILED"
+              if rc["version"] and re.search(rb"not allowed in NODE_OPTIONS|invalid value for NODE_OPTIONS",version,re.I):
+                  return "NODE_OPTIONS_REJECTED"
+              if not ok["version"]: return "NODE_EXEC_FAILED"
+              if not ok["bundle_traverse"]: return "BUNDLE_PERMISSION_FAILED"
+              if not ok["bundle_exists"]: return "BUNDLE_MISSING"
+              if not ok["bundle_read"]: return "BUNDLE_PERMISSION_FAILED"
+              if rc["check"]: return "NODE_STARTUP_FAILED"
+              if b" category=DATABASE_INITIALIZATION_FAILED " in runtime: return "DATABASE_INITIALIZATION_FAILED"
+              if b" category=NODE_STARTUP_FAILED " in runtime: return "NODE_STARTUP_FAILED"
+              return "UNKNOWN"
+
+          def permission_control(d, ref, script, item):
+              import http.client, json, time
+              web = ref["Id"]
+              phase = "precheck"
+              try:
+                  def same():
+                      row = d["inspect"]("container",web)
+                      assert all(row[k]==ref[k] for k in
+                                 ("Id","Image","Path","Args","Config","HostConfig","Mounts","RestartCount"))
+                      return row["State"]
+                  d["check_firewall"]()
+                  assert same()==ref["State"] and ref["State"]["Status"]=="exited"
+                  assert item.name=="entrypoint.sh" and item.isreg() and (item.uid,item.gid,item.mode)==(0,0,0o711)
+                  before = set(d["docker"]("diff",web).splitlines())
+                  assert not any(line.endswith(" /entrypoint.sh") for line in before)
+                  pg = d["inspect"]("container",d["pg"])
+                  assert pg["State"]["Running"]
+                  emit("ROOT_CAUSE_CONFIRMED=YES class=ENTRYPOINT_READ_DENIED")
+                  phase = "entry_mode"
+                  # Stream one canonical public file into the stopped container's writable layer.
+                  # No Dockerfile, mounts, host chmod, user override, or additional image.
+                  buf = io.BytesIO()
+                  with tarfile.open(fileobj=buf,mode="w") as tar:
+                      out = tarfile.TarInfo("entrypoint.sh")
+                      out.size, out.mode, out.mtime = len(script), 0o755, item.mtime
+                      tar.addfile(out,io.BytesIO(script))
+                  subprocess.run(["docker","cp","-",web+":/"],input=buf.getvalue(),timeout=15,check=True)
+                  archive = subprocess.check_output(["docker","cp",web+":/entrypoint.sh","-"],timeout=15)
+                  with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+                      fixed, = tar.getmembers()
+                      assert fixed.isreg() and fixed.name==item.name and (fixed.uid,fixed.gid,fixed.mode)==(0,0,0o755)
+                      assert fixed.size==len(script) and tar.extractfile(fixed).read()==script
+                  assert set(d["docker"]("diff",web).splitlines())==before|{"C /entrypoint.sh"}
+                  assert same()==ref["State"]
+                  emit("component=entry_root_0755_only status=YES")
+                  phase = "web_start"
+                  d["check_firewall"]()
+                  d["docker"]("start",web)
+                  started = same()
+                  def alive():
+                      now = same()
+                      assert now["Running"] and now["Status"]=="running" and not now["OOMKilled"] and not now["Error"]
+                      assert now["Pid"]==started["Pid"]>0 and now["StartedAt"]==started["StartedAt"]
+                  alive()
+                  d["inventory"](("postgres","web"))
+                  assert d["docker"]("exec",web,"id","-u")=="1001"
+                  emit("component=web_start status=YES")
+                  phase = "web_dns"
+                  d["check_web_dns"]("web")
+                  emit("component=web_dns status=YES")
+                  phase = "local_health"
+                  def healthy():
+                      conn = http.client.HTTPConnection("127.0.0.1",1515,timeout=3)
+                      try:
+                          conn.request("GET","/api/health")
+                          r = conn.getresponse()
+                          body = r.read(65537)
+                          return r.status==200 and len(body)<=65536 and json.loads(body).get("status")=="ok"
+                      except (OSError,http.client.HTTPException,ValueError):
+                          return False
+                      finally:
+                          conn.close()
+                  deadline = time.monotonic()+60
+                  while not healthy():
+                      alive()
+                      assert time.monotonic()<deadline
+                      time.sleep(2)
+                  phase = "sustained_health"
+                  for _ in range(6):
+                      time.sleep(5)
+                      alive()
+                      assert healthy()
+                  d["docker"]("exec",web,"node","-e",
+                              "require('node:assert/strict').equal(require('node:fs').realpathSync('/proc/1/exe'),process.execPath)")
+                  d["check_web_dns"]("web")
+                  d["inventory"](("postgres","web"))
+                  db = d["inspect"]("container",d["pg"])
+                  assert db["Id"]==pg["Id"] and db["State"]["StartedAt"]==pg["State"]["StartedAt"]
+                  alive()
+                  emit("component=local_health http_status=200 stable_seconds=30")
+                  emit("FIX_VERIFIED=YES")
+                  return True
+              except Exception:
+                  if phase=="precheck": emit("ROOT_CAUSE_CONFIRMED=UNKNOWN")
+                  emit(f"FIX_VERIFIED=NO component={phase}")
+                  raise
+
+          def probe():
+              root = Path(os.environ["STATE"])
+              d = runpy.run_path(str(root/"runtime.py"))
+              web = d["project"]+"-web"
+              ref = d["inspect"]("container",web)
+              cfg, st = ref["Config"], ref["State"]
+              ok, rc = {}, {}
+              def flag(key,value):
+                  ok[key] = bool(value)
+                  emit(f"component={key} status={'YES' if value else 'NO'}")
+              flag("user_elmo",cfg["User"]=="elmo")
+              flag("workdir_app",cfg["WorkingDir"]=="/app")
+              flag("entry_path",ref["Path"]=="/entrypoint.sh" and cfg["Entrypoint"]==["/entrypoint.sh"])
+              flag("cmd",ref["Args"]==cfg["Cmd"]==["node",".output/server/index.mjs"])
+              options = [v for v in cfg["Env"] if v.startswith("NODE_OPTIONS=")]
+              flag("options_present",bool(options))
+              flag("options_match",options==["NODE_OPTIONS=--trace-exit --trace-uncaught"])
+              if not all(ok.values()):
+                  emit("class="+("USER_PERMISSION_FAILED" if not ok["user_elmo"] else
+                                 "WORKDIR_INVALID" if not ok["workdir_app"] else "UNKNOWN"))
+                  return False
+              rc["original"] = st["ExitCode"] if st["Status"]=="exited" and not st["OOMKilled"] and not st["Error"] else None
+              assert rc["original"] is None or type(rc["original"]) is int and 0 <= rc["original"] <= 255
+
+              # No host ports or volumes. Docker exec inherits this image's user, cwd and env.
+              p = d["create_web"]("web",diagnostic_trace=True,probe_host=cfg["Hostname"])
+              try:
+                  row = d["inspect"]("container",p)
+                  flag("same_context",row["Image"]==ref["Image"] and not row["Mounts"] and not ref["Mounts"]
+                       and all(row["Config"][k]==cfg[k] for k in ("User","WorkingDir","Hostname"))
+                       and sorted(row["Config"]["Env"])==sorted(cfg["Env"])
+                       and all(row["HostConfig"][k]==ref["HostConfig"][k] for k in
+                               ("NetworkMode","Dns","CapDrop","SecurityOpt","Sysctls","Privileged")))
+                  if not ok["same_context"]: return False
+                  d["docker"]("start",p)
+                  d["check_container"]("entry-probe",d["inspect"]("container",p),d["net"]())
+                  def run(key,*argv,data=None):
+                      result = subprocess.run(["docker","exec",*(["-i"] if data is not None else []),p,*argv],
+                                              input=data,stdout=subprocess.PIPE,stderr=subprocess.STDOUT,timeout=15)
+                      rc[key] = result.returncode
+                      print(result.stdout[:16384])
+                      emit(f"component={key} exit_code={result.returncode}")
+                      return result.stdout
+                  def test(key,expr):
+                      # Sentinel distinguishes a negative test from a broken docker exec.
+                      value = run(key,"/bin/sh","-c",f"if {expr}; then echo YES; else echo NO; fi").strip()
+                      assert rc[key]==0 and value in (b"YES",b"NO")
+                      flag(key,value==b"YES")
+                  test("uid_1001",'[ "$(id -u)" = 1001 ]')
+                  if not ok["uid_1001"]:
+                      emit("class=USER_PERMISSION_FAILED")
+                      return False
+                  test("cwd",'[ "$(pwd -P)" = /app ] && [ -x . ]')
+                  test("node_path",'command -v node >/dev/null')
+                  test("node_exec",'[ -x "$(command -v node)" ]')
+                  test("entry_exists","[ -f /entrypoint.sh ]")
+                  test("entry_read","[ -r /entrypoint.sh ]")
+                  test("entry_exec","[ -x /entrypoint.sh ]")
+                  test("bundle_traverse","[ -x .output ] && [ -x .output/server ]")
+                  test("bundle_exists","[ -f .output/server/index.mjs ]")
+                  test("bundle_read","[ -r .output/server/index.mjs ]")
+                  version = run("version","node","--version")
+                  flag("version",rc["version"]==0 and re.fullmatch(rb"v24\.\d+\.\d+",version.strip()))
+                  run("check","node","--check",".output/server/index.mjs")
+                  syntax = run("syntax","/bin/sh","-n","/entrypoint.sh")
+                  through = run("through","/entrypoint.sh","node","--version")
+
+                  # Verify canonical public bytes before feeding them to the same shell via stdin.
+                  # Read archive metadata in memory only. Never extract files or change image modes.
+                  src = d["work"]/"docker/entrypoint.sh"
+                  flag("source_0600",src.stat().st_mode & 0o7777 == 0o600)
+                  script = src.read_bytes()
+                  blob = b"blob "+str(len(script)).encode()+b"\0"+script
+                  assert hashlib.sha1(blob).hexdigest()=="b41247b9a46faa21b133f7881b1f386b9371340e"
+                  match = False
+                  if ok["entry_exists"]:
+                      archive = subprocess.check_output(["docker","cp",web+":/entrypoint.sh","-"],timeout=15)
+                      with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+                          item, = tar.getmembers()
+                          match = item.isfile() and item.size==len(script) and tar.extractfile(item).read()==script
+                      test("image_root_0711",'[ "$(stat -c "%u:%a" /entrypoint.sh)" = 0:711 ]')
+                  flag("bytes_match",match)
+                  control = run("stdin","/bin/sh","-s","--","node","--version",data=script)
+                  flag("stdin_control",rc["stdin"]==0 and control==version and ok["version"])
+                  raw = d["read_diagnostic"](root/"web-container.raw")
+                  runtime = d["read_diagnostic"](root/"web-runtime.summary")
+                  verdict = classify(ok,rc,raw,through,version,syntax,runtime)
+                  healthy = os.environ["LOCAL_WEB_OUTCOME"]=="success" and st["Running"]
+                  passed = (healthy and all(v for k,v in ok.items() if k not in ("source_0600","image_root_0711"))
+                            and not any(rc.values()) and through==version)
+                  tag = "NO_FAILURE_REPRODUCED" if passed else verdict
+                  digest = hashlib.sha256(repr((ok,rc,tag)).encode()).hexdigest()[:24]
+                  emit(f"component=ENTRYPOINT class={tag} fingerprint={digest}")
+              finally:
+                  d["docker"]("rm","-f","-v",p)
+                  d["check_firewall"]()
+              # Never reinterpret a failed launch as a passing original Web step.
+              evidence = d["read_diagnostic"](root/"web-evidence.summary").split()
+              confirmed = (os.environ["LOCAL_WEB_OUTCOME"]=="failure"
+                           and os.environ.get("ORIGINAL_EVIDENCE")=="success"
+                           and b"logs_exit_code=0" in evidence and b"container_exit_code=2" in evidence
+                           and tag=="ENTRYPOINT_READ_DENIED" and ok.get("image_root_0711")
+                           and all(v for k,v in ok.items() if k!="entry_read") and rc["check"]==0)
+              if not confirmed:
+                  emit("ROOT_CAUSE_CONFIRMED=UNKNOWN FIX_VERIFIED=SKIPPED")
+                  return passed
+              return permission_control(d,ref,script,item)
+
+          def emit(line):
+              # Only literal field names/enums, integer codes and a structural digest reach fd 3.
+              os.write(3,(line+"\n").encode("ascii"))
+
+          if __name__ == "__main__":
+              try:
+                  success = probe()
+              except Exception:
+                  emit("component=ENTRY_PROBE class=UNKNOWN")
+                  raise
+              raise SystemExit(0 if success else 1)
+          PY
 
       - name: Start Demo Web for an explicitly requested preview
         if: inputs.run_mode == 'preview'
@@ -1695,7 +1951,7 @@ jobs:
               raise SystemExit(problems[0][1])
           PY
           then
-            printf 'stage=cleanup db=none exit_code=0 class=OK\n'
+            printf 'stage=cleanup db=none exit_code=0 class=OK\nCLEANUP=PASS\n'
           else
-            rc=$?; printf 'stage=cleanup db=none exit_code=%d class=CLEANUP_FAILED\n' "$rc"; exit "$rc"
+            rc=$?; printf 'stage=cleanup db=none exit_code=%d class=CLEANUP_FAILED\nCLEANUP=FAIL\n' "$rc"; exit "$rc"
           fi
