@@ -1002,6 +1002,7 @@ jobs:
           stage local_health elmo local_web_health
 
       - name: Capture bounded Local Web failure evidence
+        id: original_evidence
         if: failure() && steps.local_web.outcome == 'failure'
         run: |
           source "$STATE/stage.sh" 2>/dev/null || {
@@ -1018,6 +1019,7 @@ jobs:
         timeout-minutes: 6
         env:
           LOCAL_WEB_OUTCOME: ${{ steps.local_web.outcome }}
+          ORIGINAL_EVIDENCE: ${{ steps.original_evidence.outcome }}
         run: |
           umask 077
           raw="$(mktemp "$STATE/entry-probe.XXXXXX" 2>/dev/null)" || exit 1
@@ -1048,6 +1050,93 @@ jobs:
               if b" category=DATABASE_INITIALIZATION_FAILED " in runtime: return "DATABASE_INITIALIZATION_FAILED"
               if b" category=NODE_STARTUP_FAILED " in runtime: return "NODE_STARTUP_FAILED"
               return "UNKNOWN"
+
+          def permission_control(d, ref, script, item):
+              import http.client, json, time
+              web = ref["Id"]
+              phase = "precheck"
+              try:
+                  def same():
+                      row = d["inspect"]("container",web)
+                      assert all(row[k]==ref[k] for k in
+                                 ("Id","Image","Path","Args","Config","HostConfig","Mounts","RestartCount"))
+                      return row["State"]
+                  d["check_firewall"]()
+                  assert same()==ref["State"] and ref["State"]["Status"]=="exited"
+                  assert item.name=="entrypoint.sh" and item.isreg() and (item.uid,item.gid,item.mode)==(0,0,0o711)
+                  before = set(d["docker"]("diff",web).splitlines())
+                  assert not any(line.endswith(" /entrypoint.sh") for line in before)
+                  pg = d["inspect"]("container",d["pg"])
+                  assert pg["State"]["Running"]
+                  emit("ROOT_CAUSE_CONFIRMED=YES class=ENTRYPOINT_READ_DENIED")
+                  phase = "entry_mode"
+                  # Stream one canonical public file into the stopped container's writable layer.
+                  # No Dockerfile, mounts, host chmod, user override, or additional image.
+                  buf = io.BytesIO()
+                  with tarfile.open(fileobj=buf,mode="w") as tar:
+                      out = tarfile.TarInfo("entrypoint.sh")
+                      out.size, out.mode, out.mtime = len(script), 0o755, item.mtime
+                      tar.addfile(out,io.BytesIO(script))
+                  subprocess.run(["docker","cp","-",web+":/"],input=buf.getvalue(),timeout=15,check=True)
+                  archive = subprocess.check_output(["docker","cp",web+":/entrypoint.sh","-"],timeout=15)
+                  with tarfile.open(fileobj=io.BytesIO(archive)) as tar:
+                      fixed, = tar.getmembers()
+                      assert fixed.isreg() and fixed.name==item.name and (fixed.uid,fixed.gid,fixed.mode)==(0,0,0o755)
+                      assert fixed.size==len(script) and tar.extractfile(fixed).read()==script
+                  assert set(d["docker"]("diff",web).splitlines())==before|{"C /entrypoint.sh"}
+                  assert same()==ref["State"]
+                  emit("component=entry_root_0755_only status=YES")
+                  phase = "web_start"
+                  d["check_firewall"]()
+                  d["docker"]("start",web)
+                  started = same()
+                  def alive():
+                      now = same()
+                      assert now["Running"] and now["Status"]=="running" and not now["OOMKilled"] and not now["Error"]
+                      assert now["Pid"]==started["Pid"]>0 and now["StartedAt"]==started["StartedAt"]
+                  alive()
+                  d["inventory"](("postgres","web"))
+                  assert d["docker"]("exec",web,"id","-u")=="1001"
+                  emit("component=web_start status=YES")
+                  phase = "web_dns"
+                  d["check_web_dns"]("web")
+                  emit("component=web_dns status=YES")
+                  phase = "local_health"
+                  def healthy():
+                      conn = http.client.HTTPConnection("127.0.0.1",1515,timeout=3)
+                      try:
+                          conn.request("GET","/api/health")
+                          r = conn.getresponse()
+                          body = r.read(65537)
+                          return r.status==200 and len(body)<=65536 and json.loads(body).get("status")=="ok"
+                      except (OSError,http.client.HTTPException,ValueError):
+                          return False
+                      finally:
+                          conn.close()
+                  deadline = time.monotonic()+60
+                  while not healthy():
+                      alive()
+                      assert time.monotonic()<deadline
+                      time.sleep(2)
+                  phase = "sustained_health"
+                  for _ in range(6):
+                      time.sleep(5)
+                      alive()
+                      assert healthy()
+                  d["docker"]("exec",web,"node","-e",
+                              "require('node:assert/strict').equal(require('node:fs').realpathSync('/proc/1/exe'),process.execPath)")
+                  d["check_web_dns"]("web")
+                  d["inventory"](("postgres","web"))
+                  db = d["inspect"]("container",d["pg"])
+                  assert db["Id"]==pg["Id"] and db["State"]["StartedAt"]==pg["State"]["StartedAt"]
+                  alive()
+                  emit("component=local_health http_status=200 stable_seconds=30")
+                  emit("FIX_VERIFIED=YES")
+                  return True
+              except Exception:
+                  if phase=="precheck": emit("ROOT_CAUSE_CONFIRMED=UNKNOWN")
+                  emit(f"FIX_VERIFIED=NO component={phase}")
+                  raise
 
           def probe():
               root = Path(os.environ["STATE"])
@@ -1142,10 +1231,20 @@ jobs:
                   tag = "NO_FAILURE_REPRODUCED" if passed else verdict
                   digest = hashlib.sha256(repr((ok,rc,tag)).encode()).hexdigest()[:24]
                   emit(f"component=ENTRYPOINT class={tag} fingerprint={digest}")
-                  return passed
               finally:
                   d["docker"]("rm","-f","-v",p)
                   d["check_firewall"]()
+              # Never reinterpret a failed launch as a passing original Web step.
+              evidence = d["read_diagnostic"](root/"web-evidence.summary").split()
+              confirmed = (os.environ["LOCAL_WEB_OUTCOME"]=="failure"
+                           and os.environ.get("ORIGINAL_EVIDENCE")=="success"
+                           and b"logs_exit_code=0" in evidence and b"container_exit_code=2" in evidence
+                           and tag=="ENTRYPOINT_READ_DENIED" and ok.get("image_root_0711")
+                           and all(v for k,v in ok.items() if k!="entry_read") and rc["check"]==0)
+              if not confirmed:
+                  emit("ROOT_CAUSE_CONFIRMED=UNKNOWN FIX_VERIFIED=SKIPPED")
+                  return passed
+              return permission_control(d,ref,script,item)
 
           def emit(line):
               # Only literal field names/enums, integer codes and a structural digest reach fd 3.
@@ -1852,7 +1951,7 @@ jobs:
               raise SystemExit(problems[0][1])
           PY
           then
-            printf 'stage=cleanup db=none exit_code=0 class=OK\n'
+            printf 'stage=cleanup db=none exit_code=0 class=OK\nCLEANUP=PASS\n'
           else
-            rc=$?; printf 'stage=cleanup db=none exit_code=%d class=CLEANUP_FAILED\n' "$rc"; exit "$rc"
+            rc=$?; printf 'stage=cleanup db=none exit_code=%d class=CLEANUP_FAILED\nCLEANUP=FAIL\n' "$rc"; exit "$rc"
           fi
