@@ -1736,7 +1736,7 @@ jobs:
           else
             rc=$?; printf 'stage=cleanup db=none exit_code=%d class=CLEANUP_FAILED\nCLEANUP=FAIL\n' "$rc"; exit "$rc"
           fi
-tunnel-check:
+  tunnel-check:
     name: Isolated Cloudflare Quick Tunnel and HTTPS check
     if: github.event_name == 'workflow_dispatch' && github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.run_mode == 'tunnel-check'
     runs-on: ubuntu-24.04
