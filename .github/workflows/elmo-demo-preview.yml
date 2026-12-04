@@ -698,6 +698,85 @@ jobs:
                   if http != "UNKNOWN" and curl_code in {"0","22"}:
                       return "HEALTH_HTTP_FAILED"
               return "UNCLASSIFIED"
+          local_env_names = ("DATABASE_URL","BETTER_AUTH_SECRET","SCRAPE_TARGETS","ELMO_ENCRYPTION_KEY","DEPLOYMENT_MODE")
+          def web_launch_config(name,presence):
+              if presence != "PRESENT":
+                  return {}
+              try:
+                  result = subprocess.run(["docker","container","inspect","--format","{{json .Config}}",name],
+                                          capture_output=True,timeout=15)
+                  if result.returncode == 0:
+                      value = json.loads(result.stdout)
+                      if isinstance(value,dict):
+                          return value
+              except (subprocess.TimeoutExpired,ValueError):
+                  pass
+              return {}
+          def summarize_web_runtime(phase,status,code,category,config,web_log):
+              entrypoint = ("MATCH" if config["Entrypoint"] == ["/entrypoint.sh"] else "MISMATCH") if "Entrypoint" in config else "UNKNOWN"
+              cmd = ("MATCH" if config["Cmd"] == ["node",".output/server/index.mjs"] else "MISMATCH") if "Cmd" in config else "UNKNOWN"
+              values = config.get("Env")
+              entries = dict(v.split("=",1) for v in values if isinstance(v,str) and "=" in v) if isinstance(values,list) else None
+              env = {
+                  key: "UNKNOWN" if entries is None else "PRESENT" if entries.get(key,"").strip() else "MISSING"
+                  for key in local_env_names
+              }
+
+              # Fixed signatures only. Arbitrary names, paths, variable values and log text never leave the runner.
+              names = ("SyntaxError","TypeError","ReferenceError","RangeError","AggregateError","Error")
+              codes = ("ERR_MODULE_NOT_FOUND","MODULE_NOT_FOUND","ERR_DLOPEN_FAILED","ERR_INVALID_ARG_VALUE",
+                       "ERR_INVALID_URL","ERR_OSSL_EVP_UNSUPPORTED","EACCES","ENOENT","EINVAL","EADDRINUSE",
+                       "ECONNREFUSED","ECONNRESET","ETIMEDOUT","ENOTFOUND","EAI_AGAIN","28P01","3D000","42P01","42501","57P03")
+              failure_log = web_log if status in {"exited","dead"} else b""
+              name = next((n for n in names if re.search(rb"(?m)^[ \t]*(?:\[cause\]: )?" + n.encode() + rb"(?= \[|:)",failure_log)), "UNKNOWN")
+              known_code = rb"|".join(c.encode() for c in codes)
+              matches = re.findall(rb"\[(" + known_code + rb")\]|(?m:^[ \t]*code:[ \t]*['\"]?(" +
+                                   known_code + rb")(?=['\", \r\n]|$))",failure_log)
+              found = {(bracket or field).decode("ascii") for bracket,field in matches}
+              # Inline errno names are accepted only in Node's connect/listen/open error form.
+              found.update(m.decode("ascii") for m in re.findall(
+                  rb"\b(?:connect|listen|open|getaddrinfo) (" + known_code + rb")(?=[\s,;)'\"}]|$)",failure_log))
+              error_code = next((c for c in codes if c in found),"UNKNOWN")
+              lower = failure_log.lower()
+              signature = "UNCLASSIFIED"
+              if entrypoint == "MISMATCH" or cmd == "MISMATCH":
+                  signature = "LAUNCH_CONFIG_MISMATCH"
+              elif category == "MISSING_ENVIRONMENT" or "MISSING" in env.values():
+                  signature = "MISSING_ENVIRONMENT"
+              elif re.search(rb"(?m)^/?entrypoint\.sh: .*syntax error|(?m:^\S*sh: .*syntax error)",lower):
+                  signature = "SHELL_ENTRYPOINT_FAILED"
+              elif "ERR_DLOPEN_FAILED" in found or re.search(rb"error loading shared library|error relocating|invalid elf header|exec format error|glibc_[0-9.]+.*not found",lower):
+                  signature = "NATIVE_LIBRARY_FAILED"
+              elif category == "DATABASE_CONNECTION_FAILED" or found.intersection({"28P01","3D000","42P01","42501","57P03"}):
+                  signature = "DATABASE_INITIALIZATION_FAILED"
+              elif found.intersection({"ERR_INVALID_ARG_VALUE","ERR_INVALID_URL","ERR_OSSL_EVP_UNSUPPORTED"}) or b"invalid deployment_mode:" in lower:
+                  signature = "RUNTIME_CONFIG_INVALID"
+              elif category == "NODE_STARTUP_FAILED" or found.intersection({"ERR_MODULE_NOT_FOUND","MODULE_NOT_FOUND"}):
+                  signature = "NODE_STARTUP_FAILED"
+
+              # Fingerprint a fixed structural vocabulary, never the original bytes or secret values.
+              markers = []
+              for tag, pattern in (
+                  ("EXCEPTION",rb"(?im)^[ \t]*(?:\w*error|exception)(?= \[|:)"),
+                  ("STACK",rb"(?m)^[ \t]+at[ \t]+"),
+                  ("NODE",rb"(?im)^(?:node:|node\.js v)"),
+                  ("NITRO",rb"(?im)^\[nitro\]"),
+                  ("SHELL",rb"(?im)^[^ \t\r\n]*sh:"),
+                  ("POSTGRES",rb"(?i)\b(?:postgres(?:ql)?|pg[_-]pool)\b"),
+              ):
+                  if re.search(pattern,web_log):
+                      markers.append(tag)
+              if not markers:
+                  markers = ["OTHER_TEXT" if web_log.strip() else "NO_LOG"]
+              count = len(web_log.splitlines())
+              log_shape = "NONE" if not count else "ONE" if count == 1 else "FEW" if count <= 8 else "MANY"
+              structural = ",".join(markers)
+              parts = ("v1",phase,status,str(code),category,entrypoint,cmd,*env.values(),name,error_code,signature,structural,log_shape)
+              fingerprint = hashlib.sha256("|".join(parts).encode("ascii")).hexdigest()[:24]
+              context = (f"web_runtime entrypoint={entrypoint} cmd={cmd} error_name={name} error_code={error_code} "
+                         f"category={signature} markers={structural} log_shape={log_shape} fingerprint={fingerprint}")
+              presence = "required_env " + " ".join(f"{key}={value}" for key,value in env.items())
+              (state/"web-runtime.summary").write_text(context+"\n"+presence+"\n")
           def web_evidence():
               phase = (state/"web-phase").read_text().strip()
               assert phase in {"web_create","web_start","web_state","web_dns","local_health"}
@@ -781,6 +860,7 @@ jobs:
                           f"phase_log={'PRESENT' if command_log else 'EMPTY_OR_MISSING'} "
                           f"web_log={'PRESENT' if web_log else 'EMPTY_OR_UNAVAILABLE'} hint={hint}")
               (state/"web-evidence.summary").write_text(evidence+"\n")
+              summarize_web_runtime(phase,status,code,category,web_launch_config(name,presence),web_log)
           def remove_local():
               docker("rm","-f","-v",project+"-web")
               inventory(("postgres","web-demo"))
@@ -849,6 +929,8 @@ jobs:
           }
           runtime web_evidence elmo
           grep -xE 'failed_stage=(web_create|web_start|web_state|web_dns|local_health) stage_exit_code=([0-9]+|UNKNOWN) curl_exit_code=([0-9]+|UNKNOWN) http_status=([1-5][0-9]{2}|UNKNOWN) container=(PRESENT|CONTAINER_NOT_CREATED|UNKNOWN) status=(created|running|paused|restarting|removing|exited|dead|UNKNOWN) container_exit_code=([0-9]+|UNKNOWN) oom_killed=(true|false|UNKNOWN) state_error=(PRESENT|EMPTY|UNKNOWN) inspect_exit_code=-?[0-9]+ logs_exit_code=(-?[0-9]+|SKIPPED) class=(DOCKER_CREATE_FAILED|DOCKER_START_FAILED|NODE_STARTUP_FAILED|MISSING_ENVIRONMENT|DATABASE_CONNECTION_FAILED|DNS_RESOLUTION_FAILED|OOM_KILLED|PORT_BIND_FAILED|HEALTH_HTTP_FAILED|HEALTH_TIMEOUT|WEB_PROCESS_EXITED|UNCLASSIFIED) phase_log=(PRESENT|EMPTY_OR_MISSING) web_log=(PRESENT|EMPTY_OR_UNAVAILABLE) hint=(NO_ALLOWLISTED_SIGNATURE|CONNECTION_REFUSED|PERMISSION_DENIED|TIMEOUT_TEXT|CLASSIFIED)' "$STATE/web-evidence.summary"
+          grep -xE 'web_runtime entrypoint=(MATCH|MISMATCH|UNKNOWN) cmd=(MATCH|MISMATCH|UNKNOWN) error_name=(SyntaxError|TypeError|ReferenceError|RangeError|AggregateError|Error|UNKNOWN) error_code=(ERR_MODULE_NOT_FOUND|MODULE_NOT_FOUND|ERR_DLOPEN_FAILED|ERR_INVALID_ARG_VALUE|ERR_INVALID_URL|ERR_OSSL_EVP_UNSUPPORTED|EACCES|ENOENT|EINVAL|EADDRINUSE|ECONNREFUSED|ECONNRESET|ETIMEDOUT|ENOTFOUND|EAI_AGAIN|28P01|3D000|42P01|42501|57P03|UNKNOWN) category=(LAUNCH_CONFIG_MISMATCH|MISSING_ENVIRONMENT|SHELL_ENTRYPOINT_FAILED|NATIVE_LIBRARY_FAILED|DATABASE_INITIALIZATION_FAILED|RUNTIME_CONFIG_INVALID|NODE_STARTUP_FAILED|UNCLASSIFIED) markers=(EXCEPTION|STACK|NODE|NITRO|SHELL|POSTGRES|OTHER_TEXT|NO_LOG)(,(EXCEPTION|STACK|NODE|NITRO|SHELL|POSTGRES))* log_shape=(NONE|ONE|FEW|MANY) fingerprint=[0-9a-f]{24}' "$STATE/web-runtime.summary"
+          grep -xE 'required_env DATABASE_URL=(PRESENT|MISSING|UNKNOWN) BETTER_AUTH_SECRET=(PRESENT|MISSING|UNKNOWN) SCRAPE_TARGETS=(PRESENT|MISSING|UNKNOWN) ELMO_ENCRYPTION_KEY=(PRESENT|MISSING|UNKNOWN) DEPLOYMENT_MODE=(PRESENT|MISSING|UNKNOWN)' "$STATE/web-runtime.summary"
 
       - name: Start Demo Web for an explicitly requested preview
         if: inputs.run_mode == 'preview'
