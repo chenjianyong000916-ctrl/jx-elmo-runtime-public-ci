@@ -4,7 +4,7 @@ on:
   workflow_dispatch:
     inputs:
       run_mode:
-        description: Choose local Web verification or a 60-minute read-only HTTPS preview
+        description: Choose local Web verification, isolated tunnel check, or a 60-minute read-only HTTPS preview
         type: choice
         required: true
         default: web-start
