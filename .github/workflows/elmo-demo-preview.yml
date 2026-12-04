@@ -1845,7 +1845,7 @@ tunnel-check:
               )
 
               public_url = None
-              pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com\\b")
+              pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com\b")
               deadline = time.monotonic() + 90
               while time.monotonic() < deadline:
                   text = log_path.read_text(errors="replace")
