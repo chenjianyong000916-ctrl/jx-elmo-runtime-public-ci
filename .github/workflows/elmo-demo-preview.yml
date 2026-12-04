@@ -1773,6 +1773,9 @@ tunnel-check:
           log_handle = None
           failure = None
           cleanup_ok = True
+          process_state = "NOT_STARTED"
+          process_exit_code = "NA"
+          log_lines = 0
 
           class Handler(http.server.BaseHTTPRequestHandler):
               def log_message(self, *args):
@@ -1898,6 +1901,18 @@ tunnel-check:
           except Exception as exc:
               failure = "CHECK_HARNESS_" + type(exc).__name__.upper()
           finally:
+              if process is not None:
+                  code = process.poll()
+                  if code is None:
+                      process_state = "RUNNING"
+                  else:
+                      process_state = "EXITED"
+                      process_exit_code = str(code)
+              if log_path.exists():
+                  try:
+                      log_lines = len(log_path.read_text(errors="replace").splitlines())
+                  except OSError:
+                      log_lines = -1
               if process is not None and process.poll() is None:
                   try:
                       os.killpg(process.pid, signal.SIGTERM)
@@ -1943,6 +1958,9 @@ tunnel-check:
               print("HTTPS_STATUS=200")
               print("HTTPS_STABLE_SECONDS=15")
               print("TUNNEL_PROCESS_ALIVE=YES")
+          print("CLOUDFLARED_STATE=" + process_state)
+          print("CLOUDFLARED_EXIT_CODE=" + process_exit_code)
+          print("CLOUDFLARED_LOG_LINES=" + str(log_lines))
           print("TUNNEL_CLEANUP=" + ("PASS" if cleanup_ok else "FAIL"))
           if failure or not cleanup_ok:
               raise SystemExit(1)
