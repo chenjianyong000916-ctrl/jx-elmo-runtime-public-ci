@@ -1259,7 +1259,7 @@ jobs:
                 if (u.origin === origin && u.pathname.startsWith('/_serverFn/')) {
                   const method = response.request().method();
                   serverFnResponses.push({method, status:response.status()});
-                  if (response.ok() && method === 'GET' && /^\\/_serverFn\\/[\\w-]+$/.test(u.pathname)) reads.add(u.pathname);
+                  if (response.ok() && method === 'GET' && /^\/_serverFn\/[\w-]+$/.test(u.pathname)) reads.add(u.pathname);
                 }
                 if (u.origin === origin && response.ok() && u.pathname.endsWith('.js')) scripts.add(u.pathname.replace(/%24/gi,'$'));
               });
