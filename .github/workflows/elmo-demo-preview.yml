@@ -1530,6 +1530,7 @@ jobs:
           origin = Path("url").read_text()
           host = urlsplit(origin).hostname
           phase = "unknown"
+          last_probe = {}
           def check(method, path, expected, marker, *, verify=False, data=None):
               headers = {"Cache-Control": "no-cache"}
               if verify:
@@ -1541,6 +1542,14 @@ jobs:
                   conn.request(method, path, data, headers)
                   r = conn.getresponse()
                   actual = (r.status, r.getheader("X-Elmo-Gate"))
+                  last_probe.update({
+                      "http_status": r.status,
+                      "gate": r.getheader("X-Elmo-Gate"),
+                      "cf_ray_present": bool(r.getheader("CF-Ray")),
+                      "cache_no_store": "no-store" in r.getheader("Cache-Control", ""),
+                      "error_type": None,
+                      "errno": None
+                  })
                   if actual != (expected, marker):
                       raise AssertionError("HTTP_GATE_MISMATCH")
                   if "no-store" not in r.getheader("Cache-Control", ""):
@@ -1548,20 +1557,27 @@ jobs:
                   if marker == "demo" and json.loads(r.read(2048)) != {"status":"ok"}:
                       raise AssertionError("HEALTH_BODY_MISMATCH")
               except Exception as exc:
+                  last_probe.update({
+                      "error_type": type(exc).__name__,
+                      "errno": getattr(exc, "errno", None)
+                  })
                   if sys.argv[1] != "closed":
-                      Path("https-check-failure").write_text(phase+"|"+type(exc).__name__+"\n")
+                      Path("https-check-failure").write_text(phase+"|"+type(exc).__name__+"\\n")
                   raise
               finally:
                   conn.close()
           fresh = "/api/health?check=" + secrets.token_hex(8)
           if sys.argv[1] == "closed":
-              for _ in range(30):
+              phase = "closed_gate_probe"
+              for attempt in range(30):
                   try:
                       check("GET", fresh, 503, "closed")
                       break
                   except (AssertionError, OSError, http.client.HTTPException):
+                      last_probe["attempt"] = attempt + 1
                       time.sleep(2)
               else:
+                  Path("https-closed-diagnostic.json").write_text(json.dumps(last_probe, sort_keys=True))
                   raise SystemExit(1)
           elif sys.argv[1] == "verify":
               phase = "gate_closed_probe"
@@ -1601,7 +1617,20 @@ jobs:
           PY
           python3 -I check-https.py closed
           }
-          stage https_closed none closed
+          set +e
+          ( stage https_closed none closed )
+          closed_rc=$?
+          set -e
+          if [[ -f "$STATE/https-closed-diagnostic.json" ]]; then
+            python3 -I - "$STATE/https-closed-diagnostic.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              d = json.load(f)
+          for key in ("attempt", "http_status", "gate", "cf_ray_present", "cache_no_store", "error_type", "errno"):
+              print(f"https_closed_{key}={d.get(key, 'UNKNOWN')}")
+          PY
+          fi
+          if (( closed_rc != 0 )); then exit "$closed_rc"; fi
           runtime recreate_demo elmo
           verify_https() {
           health 1518 40
