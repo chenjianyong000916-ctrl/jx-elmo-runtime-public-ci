@@ -1562,7 +1562,7 @@ jobs:
                       "errno": getattr(exc, "errno", None)
                   })
                   if sys.argv[1] != "closed":
-                      Path("https-check-failure").write_text(phase+"|"+type(exc).__name__+"\\n")
+                      Path("https-check-failure").write_text(phase+"|"+type(exc).__name__+"\n")
                   raise
               finally:
                   conn.close()
