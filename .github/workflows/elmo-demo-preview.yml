@@ -1304,11 +1304,11 @@ jobs:
                 fs.writeFileSync(dir+'/scripts', JSON.stringify([...scripts]));
               }
             } finally { await browser.close(); }
-            fs.writeFileSync(dir+'/browser-pass','PASS');
+            if (!learn) fs.writeFileSync(dir+'/browser-pass','PASS');
           }
           main().catch(error => {
             const name = error && typeof error.name === 'string' && /^[A-Za-z]+$/.test(error.name) ? error.name : 'Error';
-            fs.writeFileSync(dir+'/browser-failure', phase+'|'+name);
+            if (!learn) fs.writeFileSync(dir+'/browser-failure', phase+'|'+name);
             process.exitCode=1;
           });
           JS
@@ -1518,11 +1518,13 @@ jobs:
                       raise AssertionError("CACHE_CONTROL_MISSING")
                   if marker == "demo" and json.loads(r.read(2048)) != {"status":"ok"}:
                       raise AssertionError("HEALTH_BODY_MISMATCH")
+              except Exception as exc:
+                  Path("https-check-failure").write_text(phase+"|"+type(exc).__name__)
+                  raise
               finally:
                   conn.close()
           fresh = "/api/health?check=" + secrets.token_hex(8)
-          try:
-           if sys.argv[1] == "closed":
+          if sys.argv[1] == "closed":
               for _ in range(30):
                   try:
                       check("GET", fresh, 503, "closed")
@@ -1566,9 +1568,6 @@ jobs:
               check("GET", fresh, 200, "demo")
           else:
               raise SystemExit(1)
-          except Exception as exc:
-              Path("https-check-failure").write_text(phase+"|"+type(exc).__name__)
-              raise
           PY
           python3 -I check-https.py closed
           }
