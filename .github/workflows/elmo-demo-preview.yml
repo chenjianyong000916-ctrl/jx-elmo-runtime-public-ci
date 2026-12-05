@@ -1308,7 +1308,7 @@ jobs:
           }
           main().catch(error => {
             const name = error && typeof error.name === 'string' && /^[A-Za-z]+$/.test(error.name) ? error.name : 'Error';
-            if (!learn) fs.writeFileSync(dir+'/browser-failure', phase+'|'+name);
+            if (!learn) fs.writeFileSync(dir+'/browser-failure', phase+'|'+name+'\n');
             process.exitCode=1;
           });
           JS
@@ -1520,7 +1520,7 @@ jobs:
                       raise AssertionError("HEALTH_BODY_MISMATCH")
               except Exception as exc:
                   if sys.argv[1] != "closed":
-                      Path("https-check-failure").write_text(phase+"|"+type(exc).__name__)
+                      Path("https-check-failure").write_text(phase+"|"+type(exc).__name__+"\n")
                   raise
               finally:
                   conn.close()
@@ -1590,7 +1590,7 @@ jobs:
               if [[ -f "$STATE/$marker" ]]; then printf 'https_verify_marker=%s PASS\n' "$marker"; fi
             done
             if [[ -f "$STATE/https-check-failure" ]]; then
-              IFS='|' read -r phase error < "$STATE/https-check-failure"
+              IFS='|' read -r phase error < "$STATE/https-check-failure" || :
               if [[ "$phase" =~ ^[a-z0-9_]+$ && "$error" =~ ^[A-Za-z]+$ ]]; then
                 printf 'https_check_failure_phase=%s error_type=%s\n' "$phase" "$error"
               else
@@ -1598,7 +1598,7 @@ jobs:
               fi
             fi
             if [[ -f "$STATE/browser-failure" ]]; then
-              IFS='|' read -r phase error < "$STATE/browser-failure"
+              IFS='|' read -r phase error < "$STATE/browser-failure" || :
               if [[ "$phase" =~ ^[a-z0-9_]+$ && "$error" =~ ^[A-Za-z]+$ ]]; then
                 printf 'browser_failure_phase=%s error_type=%s\n' "$phase" "$error"
               else
@@ -1617,13 +1617,14 @@ jobs:
               printf 'https_verify_last_completed=browser_passed\n'
             fi
           }
-          if stage https_verify elmo verify_https; then
-            report_https_verify
-          else
-            rc=$?
-            report_https_verify
-            exit "$rc"
-          fi
+          # Do not invoke stage() as an if-condition: Bash disables errexit inside
+          # functions called from conditional contexts, which can mask a failed browser test.
+          set +e
+          ( stage https_verify elmo verify_https )
+          rc=$?
+          set -e
+          report_https_verify
+          exit "$rc"
 
       - name: Publish the verified URL and keep the preview open for one hour
         if: success() && steps.local_web.outcome == 'success' && inputs.run_mode == 'preview'
