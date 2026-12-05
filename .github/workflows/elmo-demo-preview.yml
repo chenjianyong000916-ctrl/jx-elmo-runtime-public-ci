@@ -4,13 +4,14 @@ on:
   workflow_dispatch:
     inputs:
       run_mode:
-        description: Choose local Web verification or a 60-minute read-only HTTPS preview
+        description: Choose local Web verification, isolated tunnel check, or a 60-minute read-only HTTPS preview
         type: choice
         required: true
         default: web-start
         options:
           - web-start
           - preview
+          - tunnel-check
 
 permissions: {}
 
@@ -20,7 +21,7 @@ concurrency:
 
 jobs:
   preview:
-    if: github.event_name == 'workflow_dispatch' && github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci' && github.ref == 'refs/heads/main' && github.ref_protected
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.run_mode != 'tunnel-check'
     runs-on: ubuntu-24.04
     timeout-minutes: 120
     environment: private-source-readonly
@@ -1735,3 +1736,232 @@ jobs:
           else
             rc=$?; printf 'stage=cleanup db=none exit_code=%d class=CLEANUP_FAILED\nCLEANUP=FAIL\n' "$rc"; exit "$rc"
           fi
+  tunnel-check:
+    name: Isolated Cloudflare Quick Tunnel and HTTPS check
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.run_mode == 'tunnel-check'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Verify the pinned Quick Tunnel from a loopback-only test origin
+        shell: bash
+        env:
+          CLOUDFLARED_VERSION: "2026.11.2"
+          CLOUDFLARED_SHA256: "56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf"
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -I - <<'PY'
+          import hashlib, http.server, os, pathlib, re, secrets, shutil, signal
+          import socket, subprocess, tempfile, threading, time, urllib.error, urllib.request
+
+          class CheckFailure(Exception):
+              def __init__(self, category):
+                  self.category = category
+
+          root = pathlib.Path(tempfile.mkdtemp(prefix="jx-elmo-tunnel-check-", dir=os.environ["RUNNER_TEMP"]))
+          os.chmod(root, 0o700)
+          log_path = root / "cloudflared.log"
+          binary = root / "cloudflared"
+          home = root / "home"
+          home.mkdir(mode=0o700)
+          token = secrets.token_urlsafe(32)
+          body = b"JX-ELMO-TUNNEL-OK"
+          server = None
+          server_thread = None
+          process = None
+          log_handle = None
+          failure = None
+          cleanup_ok = True
+          process_state = "NOT_STARTED"
+          process_exit_code = "NA"
+          log_lines = 0
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, *args):
+                  pass
+              def do_GET(self):
+                  if self.path == "/" + token:
+                      self.send_response(200)
+                      self.send_header("Content-Type", "text/plain")
+                      self.send_header("Cache-Control", "no-store")
+                      self.send_header("Content-Length", str(len(body)))
+                      self.end_headers()
+                      self.wfile.write(body)
+                  else:
+                      self.send_response(404)
+                      self.send_header("Content-Length", "0")
+                      self.end_headers()
+
+          def classify_log(text):
+              low = text.lower()
+              if "429" in low or "rate limit" in low or "failed to create quick tunnel" in low:
+                  return "QUICK_TUNNEL_API_REJECTED"
+              if "no such host" in low or "temporary failure in name resolution" in low or "lookup " in low:
+                  return "DNS_FAILURE"
+              if "tls handshake" in low or "x509:" in low or "certificate verify failed" in low:
+                  return "TLS_FAILURE"
+              if "i/o timeout" in low or "deadline exceeded" in low or "timed out" in low:
+                  return "EDGE_CONNECT_TIMEOUT"
+              if "connection refused" in low or "dial tcp" in low or "failed to connect" in low:
+                  return "EDGE_CONNECTION_FAILED"
+              return "URL_NOT_EMITTED"
+
+          def request(url):
+              req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "JX-Elmo-Tunnel-Check/1"})
+              with urllib.request.urlopen(req, timeout=12) as response:
+                  data = response.read(256)
+                  if response.status != 200 or data != body:
+                      raise CheckFailure("HTTPS_ORIGIN_RESPONSE_INVALID")
+                  return response.status
+
+          try:
+              download = subprocess.run(
+                  ["curl", "-fsSL", "--retry", "3", "--max-time", "90",
+                   "https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-amd64",
+                   "-o", str(binary)],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+              )
+              if download.returncode != 0:
+                  raise CheckFailure("CLOUDFLARED_DOWNLOAD_FAILED")
+              digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+              if digest != os.environ["CLOUDFLARED_SHA256"]:
+                  raise CheckFailure("CLOUDFLARED_CHECKSUM_FAILED")
+              binary.chmod(0o700)
+
+              server = http.server.ThreadingHTTPServer(("127.0.0.1", 18443), Handler)
+              server.daemon_threads = True
+              server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+              server_thread.start()
+              request("http://127.0.0.1:18443/" + token)
+
+              log_handle = log_path.open("xb")
+              os.chmod(log_path, 0o600)
+              env = os.environ.copy()
+              env["HOME"] = str(home)
+              process = subprocess.Popen(
+                  [str(binary), "tunnel", "--no-autoupdate",
+                   "--metrics", "127.0.0.1:18444",
+                   "--url", "http://127.0.0.1:18443", "--output", "json"],
+                  stdin=subprocess.DEVNULL, stdout=log_handle, stderr=subprocess.STDOUT,
+                  cwd=root, env=env, start_new_session=True
+              )
+
+              public_url = None
+              pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com\b")
+              deadline = time.monotonic() + 90
+              while time.monotonic() < deadline:
+                  text = log_path.read_text(errors="replace")
+                  match = pattern.search(text)
+                  if match:
+                      public_url = match.group(0)
+                      break
+                  if process.poll() is not None:
+                      raise CheckFailure(classify_log(text) if text else "CLOUDFLARED_EXITED_EARLY")
+                  time.sleep(1)
+              if public_url is None:
+                  text = log_path.read_text(errors="replace")
+                  raise CheckFailure(classify_log(text))
+
+              endpoint = public_url + "/" + token
+              for attempt in range(18):
+                  try:
+                      request(endpoint)
+                      break
+                  except CheckFailure:
+                      raise
+                  except urllib.error.HTTPError as exc:
+                      if attempt == 17:
+                          raise CheckFailure("HTTPS_ORIGIN_HTTP_" + str(exc.code))
+                  except urllib.error.URLError as exc:
+                      reason = getattr(exc, "reason", None)
+                      if isinstance(reason, socket.gaierror):
+                          category = "PUBLIC_DNS_FAILURE"
+                      elif isinstance(reason, (TimeoutError, socket.timeout)):
+                          category = "HTTPS_EDGE_TIMEOUT"
+                      else:
+                          category = "HTTPS_ROUTE_FAILED"
+                      if attempt == 17:
+                          raise CheckFailure(category)
+                  except (TimeoutError, socket.timeout):
+                      if attempt == 17:
+                          raise CheckFailure("HTTPS_EDGE_TIMEOUT")
+                  time.sleep(2)
+
+              for _ in range(3):
+                  if process.poll() is not None:
+                      raise CheckFailure("CLOUDFLARED_EXITED_DURING_STABILITY_CHECK")
+                  request(endpoint)
+                  time.sleep(5)
+              if process.poll() is not None:
+                  raise CheckFailure("CLOUDFLARED_EXITED_DURING_STABILITY_CHECK")
+
+          except CheckFailure as exc:
+              failure = exc.category
+          except Exception as exc:
+              failure = "CHECK_HARNESS_" + type(exc).__name__.upper()
+          finally:
+              if process is not None:
+                  code = process.poll()
+                  if code is None:
+                      process_state = "RUNNING"
+                  else:
+                      process_state = "EXITED"
+                      process_exit_code = str(code)
+              if log_path.exists():
+                  try:
+                      log_lines = len(log_path.read_text(errors="replace").splitlines())
+                  except OSError:
+                      log_lines = -1
+              if process is not None and process.poll() is None:
+                  try:
+                      os.killpg(process.pid, signal.SIGTERM)
+                      process.wait(timeout=8)
+                  except subprocess.TimeoutExpired:
+                      try:
+                          os.killpg(process.pid, signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+                      try:
+                          process.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          cleanup_ok = False
+                  except ProcessLookupError:
+                      pass
+              if process is not None and process.poll() is None:
+                  cleanup_ok = False
+              if log_handle is not None:
+                  log_handle.close()
+              if server is not None:
+                  try:
+                      server.shutdown()
+                      server.server_close()
+                  except Exception:
+                      cleanup_ok = False
+              if server_thread is not None:
+                  server_thread.join(timeout=5)
+                  if server_thread.is_alive():
+                      cleanup_ok = False
+              try:
+                  shutil.rmtree(root)
+                  if root.exists():
+                      cleanup_ok = False
+              except Exception:
+                  cleanup_ok = False
+
+          if failure:
+              print("TUNNEL_CHECK=FAIL")
+              print("TUNNEL_CLASS=" + failure)
+          else:
+              print("TUNNEL_CHECK=PASS")
+              print("CLOUDFLARED_VERSION=" + os.environ["CLOUDFLARED_VERSION"])
+              print("HTTPS_STATUS=200")
+              print("HTTPS_STABLE_SECONDS=15")
+              print("TUNNEL_PROCESS_ALIVE=YES")
+          print("CLOUDFLARED_STATE=" + process_state)
+          print("CLOUDFLARED_EXIT_CODE=" + process_exit_code)
+          print("CLOUDFLARED_LOG_LINES=" + str(log_lines))
+          print("TUNNEL_CLEANUP=" + ("PASS" if cleanup_ok else "FAIL"))
+          if failure or not cleanup_ok:
+              raise SystemExit(1)
+          PY
