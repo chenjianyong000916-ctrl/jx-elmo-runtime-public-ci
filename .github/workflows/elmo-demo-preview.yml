@@ -1519,7 +1519,8 @@ jobs:
                   if marker == "demo" and json.loads(r.read(2048)) != {"status":"ok"}:
                       raise AssertionError("HEALTH_BODY_MISMATCH")
               except Exception as exc:
-                  Path("https-check-failure").write_text(phase+"|"+type(exc).__name__)
+                  if sys.argv[1] != "closed":
+                      Path("https-check-failure").write_text(phase+"|"+type(exc).__name__)
                   raise
               finally:
                   conn.close()
