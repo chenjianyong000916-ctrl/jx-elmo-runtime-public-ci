@@ -1239,6 +1239,7 @@ jobs:
           const origin = learn ? 'http://localhost:1518' : fs.readFileSync(dir+'/url','utf8');
           const proof = learn ? null : fs.readFileSync(dir+'/proof','utf8');
           const base = '/app/org/default/brand/default';
+          let phase = 'browser_launch';
           async function main() {
             const browser = await chromium.launch({args: ['--disable-background-networking']});
             try {
@@ -1257,27 +1258,44 @@ jobs:
                     /^\/_serverFn\/[\w-]+$/.test(u.pathname)) reads.add(u.pathname);
                 if (u.origin === origin && response.ok() && u.pathname.endsWith('.js')) scripts.add(u.pathname.replace(/%24/gi,'$'));
               });
+              phase = 'login_page';
               await page.goto(origin+'/auth/login');
+              phase = 'login_redirect';
               await page.waitForURL(u => u.origin === origin && u.pathname.startsWith('/app'));
+              phase = 'session_check';
               const session = await page.evaluate(async () => (await fetch('/api/auth/get-session')).json());
               assert.equal(session?.user?.email, 'demo@elmohq.com');
               assert.equal(session.user.role, 'user');
+              phase = 'brand_home';
               await page.goto(origin+base);
+              phase = 'brand_demo_marker';
               await page.getByText('Demo',{exact:true}).first().waitFor();
               // Exercise client navigation as well as direct SSR entry to a seeded brand.
               const detail = 'prompts/00000000-0000-4000-8000-000000000001';
               for (const segment of learn ? ['visibility','responses','citations','prompts',detail,'share-of-voice','sentiment','opportunities','query-fan-out'] : ['prompts','responses',detail]) {
                 const target = base+'/'+segment;
                 const destination = segment === 'prompts' ? base+'/visibility' : target;
+                const label = segment === detail ? 'prompt_detail' : segment;
+                phase = 'navigation_'+label;
                 const link = page.locator('a[href="'+target+'"]').first();
                 if (await link.isVisible()) await link.click(); else await page.goto(origin+target);
+                phase = 'url_'+label;
                 await page.waitForURL(u => u.origin === origin && u.pathname.replace(/\/$/,'') === destination);
+                phase = 'demo_marker_'+label;
                 await page.getByText('Demo',{exact:true}).first().waitFor();
-                if (destination === base+'/visibility') await page.getByRole('heading',{name:'Visibility',exact:true}).first().waitFor();
-                if (segment === 'responses') await page.locator('pre').filter({hasText:/Several platforms offer AI visibility tracking/}).first().waitFor();
+                if (destination === base+'/visibility') {
+                  phase = 'visibility_heading';
+                  await page.getByRole('heading',{name:'Visibility',exact:true}).first().waitFor();
+                }
+                if (segment === 'responses') {
+                  phase = 'response_fixture';
+                  await page.locator('pre').filter({hasText:/Several platforms offer AI visibility tracking/}).first().waitFor();
+                }
                 if (segment === detail) {
+                  phase = 'prompt_detail_heading';
                   await page.getByRole('heading',{level:1, exact:true, name:'What is the best AI monitoring tool for tracking brand visibility?'}).waitFor();
                 }
+                phase = 'networkidle_'+label;
                 await page.waitForLoadState('networkidle');
               }
               if (learn) {
@@ -1286,8 +1304,13 @@ jobs:
                 fs.writeFileSync(dir+'/scripts', JSON.stringify([...scripts]));
               }
             } finally { await browser.close(); }
+            if (!learn) fs.writeFileSync(dir+'/browser-pass','PASS');
           }
-          main().catch(() => { process.exitCode=1; });
+          main().catch(error => {
+            const name = error && typeof error.name === 'string' && /^[A-Za-z]+$/.test(error.name) ? error.name : 'Error';
+            if (!learn) fs.writeFileSync(dir+'/browser-failure', phase+'|'+name);
+            process.exitCode=1;
+          });
           JS
           node "$WORK/e2e/preview-browser.cjs" learn
           }
@@ -1477,6 +1500,7 @@ jobs:
           from urllib.parse import urlsplit
           origin = Path("url").read_text()
           host = urlsplit(origin).hostname
+          phase = "unknown"
           def check(method, path, expected, marker, *, verify=False, data=None):
               headers = {"Cache-Control": "no-cache"}
               if verify:
@@ -1487,10 +1511,17 @@ jobs:
               try:
                   conn.request(method, path, data, headers)
                   r = conn.getresponse()
-                  assert (r.status, r.getheader("X-Elmo-Gate")) == (expected, marker)
-                  assert "no-store" in r.getheader("Cache-Control", "")
-                  if marker == "demo":
-                      assert json.loads(r.read(2048)) == {"status":"ok"}
+                  actual = (r.status, r.getheader("X-Elmo-Gate"))
+                  if actual != (expected, marker):
+                      raise AssertionError("HTTP_GATE_MISMATCH")
+                  if "no-store" not in r.getheader("Cache-Control", ""):
+                      raise AssertionError("CACHE_CONTROL_MISSING")
+                  if marker == "demo" and json.loads(r.read(2048)) != {"status":"ok"}:
+                      raise AssertionError("HEALTH_BODY_MISMATCH")
+              except Exception as exc:
+                  if sys.argv[1] != "closed":
+                      Path("https-check-failure").write_text(phase+"|"+type(exc).__name__)
+                  raise
               finally:
                   conn.close()
           fresh = "/api/health?check=" + secrets.token_hex(8)
@@ -1504,18 +1535,37 @@ jobs:
               else:
                   raise SystemExit(1)
           elif sys.argv[1] == "verify":
+              phase = "gate_closed_probe"
               check("GET", fresh, 503, "closed")
+              phase = "health_over_https"
               check("GET", fresh, 200, "demo", verify=True)
-              for path in ("/admin", "/app/org/default/settings", "/app/org/default/brand/default/settings/brand",
-                           "/app/org/default/brand/default/prompts/edit", "/api/v1/brands", "/api/auth/admin/list-users", "/.git/config",
-                           "/apps/web/src/routes/index.tsx", "/assets/preview.js.map"):
+              denied_gets = (
+                  ("deny_admin", "/admin"),
+                  ("deny_org_settings", "/app/org/default/settings"),
+                  ("deny_brand_settings", "/app/org/default/brand/default/settings/brand"),
+                  ("deny_prompt_edit", "/app/org/default/brand/default/prompts/edit"),
+                  ("deny_api_brands", "/api/v1/brands"),
+                  ("deny_admin_users", "/api/auth/admin/list-users"),
+                  ("deny_git_config", "/.git/config"),
+                  ("deny_source", "/apps/web/src/routes/index.tsx"),
+                  ("deny_source_map", "/assets/preview.js.map"),
+              )
+              for label, path in denied_gets:
+                  phase = label
                   check("GET", path, 403, "denied", verify=True)
-              for method, path in (("POST","/api/v1/prompts"), ("PATCH","/api/v1/brands/default"),
-                                   ("DELETE","/api/v1/competitors/default")):
+              denied_writes = (
+                  ("deny_post_prompt", "POST", "/api/v1/prompts"),
+                  ("deny_patch_brand", "PATCH", "/api/v1/brands/default"),
+                  ("deny_delete_competitor", "DELETE", "/api/v1/competitors/default"),
+              )
+              for label, method, path in denied_writes:
+                  phase = label
                   check(method, path, 403, "denied", verify=True)
+              phase = "deny_invalid_login"
               check("POST", "/api/auth/sign-in/email", 403, "denied", verify=True,
                     data='{"email":"other@example.test","password":"synthetic"}')
           elif sys.argv[1] == "public":
+              phase = "public_health"
               check("GET", fresh, 200, "demo")
           else:
               raise SystemExit(1)
@@ -1526,13 +1576,54 @@ jobs:
           runtime recreate_demo elmo
           verify_https() {
           health 1518 40
+          printf 'PASS\n' > "$STATE/verify-demo-health"
           cd "$STATE"
           touch verify
           python3 -I check-https.py verify
+          printf 'PASS\n' > "$STATE/verify-https-before-browser"
           node "$WORK/e2e/preview-browser.cjs" verify
           python3 -I check-https.py verify
+          printf 'PASS\n' > "$STATE/verify-https-after-browser"
           }
-          stage https_verify elmo verify_https
+          report_https_verify() {
+            for marker in verify-demo-health verify-https-before-browser browser-pass verify-https-after-browser; do
+              if [[ -f "$STATE/$marker" ]]; then printf 'https_verify_marker=%s PASS\n' "$marker"; fi
+            done
+            if [[ -f "$STATE/https-check-failure" ]]; then
+              IFS='|' read -r phase error < "$STATE/https-check-failure"
+              if [[ "$phase" =~ ^[a-z0-9_]+$ && "$error" =~ ^[A-Za-z]+$ ]]; then
+                printf 'https_check_failure_phase=%s error_type=%s\n' "$phase" "$error"
+              else
+                printf 'https_check_failure_phase=UNKNOWN error_type=UNKNOWN\n'
+              fi
+            fi
+            if [[ -f "$STATE/browser-failure" ]]; then
+              IFS='|' read -r phase error < "$STATE/browser-failure"
+              if [[ "$phase" =~ ^[a-z0-9_]+$ && "$error" =~ ^[A-Za-z]+$ ]]; then
+                printf 'browser_failure_phase=%s error_type=%s\n' "$phase" "$error"
+              else
+                printf 'browser_failure_phase=UNKNOWN error_type=UNKNOWN\n'
+              fi
+            fi
+            if [[ ! -f "$STATE/verify-demo-health" ]]; then
+              printf 'https_verify_last_completed=before_demo_health\n'
+            elif [[ ! -f "$STATE/verify-https-before-browser" ]]; then
+              printf 'https_verify_last_completed=demo_health\n'
+            elif [[ ! -f "$STATE/browser-pass" && ! -f "$STATE/browser-failure" ]]; then
+              printf 'https_verify_last_completed=python_https_checks\n'
+            elif [[ -f "$STATE/browser-failure" ]]; then
+              printf 'https_verify_last_completed=browser_check_failed\n'
+            elif [[ ! -f "$STATE/verify-https-after-browser" ]]; then
+              printf 'https_verify_last_completed=browser_passed\n'
+            fi
+          }
+          if stage https_verify elmo verify_https; then
+            report_https_verify
+          else
+            rc=$?
+            report_https_verify
+            exit "$rc"
+          fi
 
       - name: Publish the verified URL and keep the preview open for one hour
         if: success() && steps.local_web.outcome == 'success' && inputs.run_mode == 'preview'
