@@ -1240,12 +1240,14 @@ jobs:
           const proof = learn ? null : fs.readFileSync(dir+'/proof','utf8');
           const base = '/app/org/default/brand/default';
           let phase = 'browser_launch';
+          let responseDiagnostic = null;
           async function main() {
             const browser = await chromium.launch({args: ['--disable-background-networking']});
             try {
               const context = await browser.newContext({serviceWorkers: 'block'});
               const reads = new Set();
               const scripts = new Set();
+              const serverFnResponses = [];
               await context.route('**/*', route => {
                 const req = route.request();
                 if (new URL(req.url()).origin !== origin) return route.abort();
@@ -1254,8 +1256,11 @@ jobs:
               const page = await context.newPage();
               page.on('response', response => {
                 const u = new URL(response.url());
-                if (u.origin === origin && response.ok() && response.request().method() === 'GET' &&
-                    /^\/_serverFn\/[\w-]+$/.test(u.pathname)) reads.add(u.pathname);
+                if (u.origin === origin && u.pathname.startsWith('/_serverFn/')) {
+                  const method = response.request().method();
+                  serverFnResponses.push({method, status:response.status()});
+                  if (response.ok() && method === 'GET' && /^\/_serverFn\/[\w-]+$/.test(u.pathname)) reads.add(u.pathname);
+                }
                 if (u.origin === origin && response.ok() && u.pathname.endsWith('.js')) scripts.add(u.pathname.replace(/%24/gi,'$'));
               });
               phase = 'login_page';
@@ -1289,7 +1294,30 @@ jobs:
                 }
                 if (segment === 'responses') {
                   phase = 'response_fixture';
-                  await page.locator('pre').filter({hasText:/Several platforms offer AI visibility tracking/}).first().waitFor();
+                  try {
+                    await page.locator('pre').filter({hasText:/Several platforms offer AI visibility tracking/}).first().waitFor();
+                  } catch (error) {
+                    const dom = await page.evaluate(() => {
+                      const body = document.body.innerText;
+                      return {
+                        responseHeading: Array.from(document.querySelectorAll('h1')).some(el => el.textContent?.trim() === 'Responses'),
+                        demoMarker: body.includes('Demo'),
+                        preCount: document.querySelectorAll('pre').length,
+                        llmResponseLabel: body.includes('LLM Response'),
+                        rawOutputLabel: body.includes('Raw Output'),
+                        noResponses: body.includes('No responses for the selected filters yet. Responses appear once your prompts have been run.') ||
+                          body.includes('No responses match the selected filters in this period.'),
+                        loadError: body.includes("Couldn't load responses right now. Reload the page to try again."),
+                        fixturePresent: body.includes('Several platforms offer AI visibility tracking')
+                      };
+                    });
+                    responseDiagnostic = {
+                      mode: learn ? 'local' : 'public_https',
+                      ...dom,
+                      serverFnResponses: serverFnResponses.slice(-20)
+                    };
+                    throw error;
+                  }
                 }
                 if (segment === detail) {
                   phase = 'prompt_detail_heading';
@@ -1308,7 +1336,8 @@ jobs:
           }
           main().catch(error => {
             const name = error && typeof error.name === 'string' && /^[A-Za-z]+$/.test(error.name) ? error.name : 'Error';
-            if (!learn) fs.writeFileSync(dir+'/browser-failure', phase+'|'+name+'\n');
+            if (responseDiagnostic) fs.writeFileSync(dir+'/browser-diagnostic.json', JSON.stringify(responseDiagnostic));
+            fs.writeFileSync(dir+'/browser-failure', phase+'|'+name+'\n');
             process.exitCode=1;
           });
           JS
@@ -1604,6 +1633,21 @@ jobs:
               else
                 printf 'browser_failure_phase=UNKNOWN error_type=UNKNOWN\n'
               fi
+            fi
+            if [[ -f "$STATE/browser-diagnostic.json" ]]; then
+              python3 -I - "$STATE/browser-diagnostic.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              d = json.load(f)
+          for key in ("mode", "responseHeading", "demoMarker", "preCount", "llmResponseLabel",
+                      "rawOutputLabel", "noResponses", "loadError", "fixturePresent"):
+              print(f"browser_response_{key}={d.get(key, 'UNKNOWN')}")
+          requests = d.get("serverFnResponses", [])
+          print(f"browser_server_fn_count={len(requests)}")
+          print("browser_server_fn_statuses=" + ",".join(
+              f"{r.get('method','?')}:{r.get('status','?')}" for r in requests[:20]
+          ))
+          PY
             fi
             if [[ ! -f "$STATE/verify-demo-health" ]]; then
               printf 'https_verify_last_completed=before_demo_health\n'
