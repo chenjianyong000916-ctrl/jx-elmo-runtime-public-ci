@@ -1501,8 +1501,12 @@ jobs:
           HOME="$STATE/tunnel-home" python3 -I spawn.py tunnel "$STATE/cloudflared" tunnel \
             --no-autoupdate --metrics 127.0.0.1:18444 --url http://127.0.0.1:18443 --output json
           python3 -I - <<'PY'
+          import ipaddress, json, re, socket, time
           from pathlib import Path
-          import re, time
+          from urllib.parse import urlencode, urlsplit
+          from urllib.request import Request, urlopen
+          state = Path(".")
+          diagnostic = {}
           for _ in range(90):
               match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com\b", Path("tunnel.log").read_text(errors="replace"))
               if match:
@@ -1510,10 +1514,107 @@ jobs:
                   break
               time.sleep(1)
           else:
+              diagnostic.update({"url_found": False, "tunnel_ready": False})
+              (state / "tunnel-ready-diagnostic.json").write_text(json.dumps(diagnostic, sort_keys=True))
               raise SystemExit(1)
+          host = urlsplit(match[0]).hostname
+          diagnostic["url_found"] = True
+          # A printed Quick Tunnel URL is not proof that cloudflared has registered
+          # an edge connection. Wait for the documented local /ready endpoint.
+          ready = False
+          for attempt in range(90):
+              try:
+                  with urlopen("http://127.0.0.1:18444/ready", timeout=2) as response:
+                      diagnostic["ready_http_status"] = response.status
+                      if response.status == 200:
+                          ready = True
+                          diagnostic["ready_attempt"] = attempt + 1
+                          break
+              except Exception as exc:
+                  diagnostic["ready_error_type"] = type(exc).__name__
+                  diagnostic["ready_errno"] = getattr(exc, "errno", None)
+              time.sleep(1)
+          diagnostic["tunnel_ready"] = ready
+          log = Path("tunnel.log").read_text(errors="replace")
+          diagnostic["registered_connection_markers"] = log.count("Registered tunnel connection")
+          diagnostic["edge_dns_error_marker"] = "error looking up cloudflare edge ips" in log.lower()
+          if not ready:
+              (state / "tunnel-ready-diagnostic.json").write_text(json.dumps(diagnostic, sort_keys=True))
+              raise SystemExit(2)
+          # Check public DNS over HTTPS before the first OS resolver lookup.
+          # This avoids priming a negative DNS cache while the Quick Tunnel record
+          # is still propagating.
+          doh_ready = False
+          for attempt in range(60):
+              try:
+                  query = urlencode({"name": host, "type": "A"})
+                  request = Request(
+                      "https://cloudflare-dns.com/dns-query?" + query,
+                      headers={"accept": "application/dns-json", "cache-control": "no-cache"}
+                  )
+                  with urlopen(request, timeout=5) as response:
+                      answer = json.loads(response.read(65536))
+                  diagnostic["doh_status"] = answer.get("Status")
+                  ips = []
+                  for row in answer.get("Answer", []):
+                      if row.get("type") == 1:
+                          try:
+                              ips.append(str(ipaddress.IPv4Address(row.get("data", ""))))
+                          except ipaddress.AddressValueError:
+                              pass
+                  diagnostic["doh_a_answer_count"] = len(set(ips))
+                  if answer.get("Status") == 0 and ips:
+                      doh_ready = True
+                      diagnostic["doh_attempt"] = attempt + 1
+                      break
+              except Exception as exc:
+                  diagnostic["doh_error_type"] = type(exc).__name__
+                  diagnostic["doh_errno"] = getattr(exc, "errno", None)
+              time.sleep(1)
+          diagnostic["public_dns_ready"] = doh_ready
+          if not doh_ready:
+              (state / "tunnel-ready-diagnostic.json").write_text(json.dumps(diagnostic, sort_keys=True))
+              raise SystemExit(3)
+          # Only now ask the runner's normal resolver. This is the first lookup
+          # for the generated hostname in this job.
+          os_dns_ready = False
+          for attempt in range(15):
+              try:
+                  records = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+                  diagnostic["os_dns_address_count"] = len(records)
+                  os_dns_ready = bool(records)
+                  if os_dns_ready:
+                      diagnostic["os_dns_attempt"] = attempt + 1
+                      break
+              except OSError as exc:
+                  diagnostic["os_dns_error_type"] = type(exc).__name__
+                  diagnostic["os_dns_errno"] = getattr(exc, "errno", None)
+              time.sleep(1)
+          diagnostic["os_dns_ready"] = os_dns_ready
+          (state / "tunnel-ready-diagnostic.json").write_text(json.dumps(diagnostic, sort_keys=True))
+          if not os_dns_ready:
+              raise SystemExit(4)
           PY
           }
-          stage tunnel none tunnel_start
+          set +e
+          ( stage tunnel none tunnel_start )
+          tunnel_rc=$?
+          set -e
+          if [[ -f "$STATE/tunnel-ready-diagnostic.json" ]]; then
+            python3 -I - "$STATE/tunnel-ready-diagnostic.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              d = json.load(f)
+          for key in ("url_found", "tunnel_ready", "ready_http_status", "ready_attempt",
+                      "registered_connection_markers", "edge_dns_error_marker", "doh_status",
+                      "doh_a_answer_count", "public_dns_ready", "doh_attempt", "doh_error_type",
+                      "doh_errno", "os_dns_ready", "os_dns_address_count", "os_dns_attempt",
+                      "os_dns_error_type", "os_dns_errno"):
+              print(f"tunnel_{key}={d.get(key, 'UNKNOWN')}")
+          PY
+          fi
+          if (( tunnel_rc != 0 )); then exit "$tunnel_rc"; fi
+
 
       - name: Verify the closed gate and the accepted Demo over real HTTPS
         if: success() && steps.local_web.outcome == 'success' && inputs.run_mode == 'preview'
