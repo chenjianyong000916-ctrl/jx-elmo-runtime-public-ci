@@ -1441,7 +1441,8 @@ jobs:
                   if not kind or len(raw) > 16384 or self.headers.get("Transfer-Encoding"):
                       return self.refuse(403, "denied")
                   headers = {k:v for k,v in self.headers.items() if k.lower() in
-                             {"accept", "accept-language", "cookie", "content-type", "user-agent"}
+                             {"accept", "accept-language", "cookie", "content-type", "user-agent",
+                              "origin", "referer", "sec-fetch-site"}
                              or k.lower().startswith(("x-tsr-", "x-tss-"))}
                   headers.update({"Host":host, "X-Forwarded-Proto":"https", "X-Forwarded-Host":host,
                                   "Accept-Encoding":"identity"})
