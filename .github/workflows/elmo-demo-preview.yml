@@ -1258,8 +1258,10 @@ jobs:
                 const u = new URL(response.url());
                 if (u.origin === origin && u.pathname.startsWith('/_serverFn/')) {
                   const method = response.request().method();
-                  serverFnResponses.push({method, status:response.status()});
-                  if (response.ok() && method === 'GET' && /^\/_serverFn\/[\w-]+$/.test(u.pathname)) reads.add(u.pathname);
+                  const headers = response.headers();
+                  const gate = headers['x-elmo-gate'] || 'missing';
+                  serverFnResponses.push({method, status:response.status(), gate});
+                  if (response.ok() && method === 'GET' && /^\\/_serverFn\\/[\\w-]+$/.test(u.pathname)) reads.add(u.pathname);
                 }
                 if (u.origin === origin && response.ok() && u.pathname.endsWith('.js')) scripts.add(u.pathname.replace(/%24/gi,'$'));
               });
@@ -1775,7 +1777,12 @@ jobs:
           requests = d.get("serverFnResponses", [])
           print(f"browser_server_fn_count={len(requests)}")
           print("browser_server_fn_statuses=" + ",".join(
-              f"{r.get('method','?')}:{r.get('status','?')}" for r in requests[:20]
+              f"{r.get('method','?')}:{r.get('status','?')}:{r.get('gate','?')}" for r in requests[:20]
+          ))
+          from collections import Counter
+          gate_counts = Counter(r.get("gate", "missing") for r in requests)
+          print("browser_server_fn_gate_counts=" + ",".join(
+              f"{key}:{gate_counts[key]}" for key in sorted(gate_counts)
           ))
           PY
             fi
