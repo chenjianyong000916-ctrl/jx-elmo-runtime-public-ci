@@ -1537,7 +1537,7 @@ jobs:
           diagnostic["tunnel_ready"] = ready
           log = Path("tunnel.log").read_text(errors="replace")
           diagnostic["registered_connection_markers"] = log.count("Registered tunnel connection")
-          diagnostic["edge_dns_error_marker"] = "error looking up Cloudflare edge IPs" in log.lower()
+          diagnostic["edge_dns_error_marker"] = "error looking up cloudflare edge ips" in log.lower()
           if not ready:
               (state / "tunnel-ready-diagnostic.json").write_text(json.dumps(diagnostic, sort_keys=True))
               raise SystemExit(2)
