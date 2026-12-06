@@ -1261,7 +1261,7 @@ jobs:
                   const headers = response.headers();
                   const gate = headers['x-elmo-gate'] || 'missing';
                   serverFnResponses.push({method, status:response.status(), gate});
-                  if (response.ok() && method === 'GET' && /^\\/_serverFn\\/[\\w-]+$/.test(u.pathname)) reads.add(u.pathname);
+                  if (response.ok() && method === 'GET' && /^\/_serverFn\/[\w-]+$/.test(u.pathname)) reads.add(u.pathname);
                 }
                 if (u.origin === origin && response.ok() && u.pathname.endsWith('.js')) scripts.add(u.pathname.replace(/%24/gi,'$'));
               });
