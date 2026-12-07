@@ -1544,44 +1544,56 @@ jobs:
           if not ready:
               (state / "tunnel-ready-diagnostic.json").write_text(json.dumps(diagnostic, sort_keys=True))
               raise SystemExit(2)
-          # Check public DNS over HTTPS before the first OS resolver lookup.
-          # This avoids priming a negative DNS cache while the Quick Tunnel record
-          # is still propagating.
+          # A Quick Tunnel hostname may not be resolvable immediately. Check two
+          # independent public recursive resolvers, and wait up to five minutes.
+          # Do not perform the runner's OS lookup until at least one public resolver
+          # confirms an A record, avoiding a premature negative-cache entry.
+          resolvers = {
+              "cloudflare": "https://cloudflare-dns.com/dns-query?",
+              "google": "https://dns.google/resolve?"
+          }
           doh_ready = False
-          for attempt in range(60):
-              try:
-                  query = urlencode({"name": host, "type": "A"})
-                  request = Request(
-                      "https://cloudflare-dns.com/dns-query?" + query,
-                      headers={"accept": "application/dns-json", "cache-control": "no-cache"}
-                  )
-                  with urlopen(request, timeout=5) as response:
-                      answer = json.loads(response.read(65536))
-                  diagnostic["doh_status"] = answer.get("Status")
-                  ips = []
-                  for row in answer.get("Answer", []):
-                      if row.get("type") == 1:
-                          try:
-                              ips.append(str(ipaddress.IPv4Address(row.get("data", ""))))
-                          except ipaddress.AddressValueError:
-                              pass
-                  diagnostic["doh_a_answer_count"] = len(set(ips))
-                  if answer.get("Status") == 0 and ips:
-                      doh_ready = True
-                      diagnostic["doh_attempt"] = attempt + 1
-                      break
-              except Exception as exc:
-                  diagnostic["doh_error_type"] = type(exc).__name__
-                  diagnostic["doh_errno"] = getattr(exc, "errno", None)
+          for attempt in range(300):
+              for provider, endpoint in resolvers.items():
+                  try:
+                      query = urlencode({"name": host, "type": "A"})
+                      request = Request(
+                          endpoint + query,
+                          headers={"accept": "application/dns-json", "cache-control": "no-cache"}
+                      )
+                      with urlopen(request, timeout=5) as response:
+                          answer = json.loads(response.read(65536))
+                      status = answer.get("Status")
+                      ips = []
+                      for row in answer.get("Answer", []):
+                          if row.get("type") == 1:
+                              try:
+                                  ips.append(str(ipaddress.IPv4Address(row.get("data", ""))))
+                              except ipaddress.AddressValueError:
+                                  pass
+                      diagnostic[f"doh_{provider}_status"] = status
+                      diagnostic[f"doh_{provider}_a_answer_count"] = len(set(ips))
+                      if status == 0 and ips:
+                          doh_ready = True
+                          diagnostic["doh_positive_resolver"] = provider
+                          diagnostic["doh_attempt"] = attempt + 1
+                          diagnostic["doh_status"] = status
+                          diagnostic["doh_a_answer_count"] = len(set(ips))
+                          break
+                  except Exception as exc:
+                      diagnostic[f"doh_{provider}_error_type"] = type(exc).__name__
+                      diagnostic[f"doh_{provider}_errno"] = getattr(exc, "errno", None)
+              if doh_ready:
+                  break
               time.sleep(1)
           diagnostic["public_dns_ready"] = doh_ready
           if not doh_ready:
               (state / "tunnel-ready-diagnostic.json").write_text(json.dumps(diagnostic, sort_keys=True))
               raise SystemExit(3)
-          # Only now ask the runner's normal resolver. This is the first lookup
-          # for the generated hostname in this job.
+          # Only now ask the runner's normal resolver. If its resolver has a
+          # cached NXDOMAIN, allow time for it to expire before abandoning preview.
           os_dns_ready = False
-          for attempt in range(15):
+          for attempt in range(30):
               try:
                   records = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
                   diagnostic["os_dns_address_count"] = len(records)
@@ -1609,9 +1621,13 @@ jobs:
           with open(sys.argv[1], encoding="utf-8") as f:
               d = json.load(f)
           for key in ("url_found", "tunnel_ready", "ready_http_status", "ready_attempt",
-                      "registered_connection_markers", "edge_dns_error_marker", "doh_status",
-                      "doh_a_answer_count", "public_dns_ready", "doh_attempt", "doh_error_type",
-                      "doh_errno", "os_dns_ready", "os_dns_address_count", "os_dns_attempt",
+                      "registered_connection_markers", "edge_dns_error_marker",
+                      "doh_cloudflare_status", "doh_cloudflare_a_answer_count",
+                      "doh_google_status", "doh_google_a_answer_count", "doh_positive_resolver",
+                      "doh_status", "doh_a_answer_count", "public_dns_ready", "doh_attempt",
+                      "doh_cloudflare_error_type", "doh_cloudflare_errno",
+                      "doh_google_error_type", "doh_google_errno",
+                      "os_dns_ready", "os_dns_address_count", "os_dns_attempt",
                       "os_dns_error_type", "os_dns_errno"):
               print(f"tunnel_{key}={d.get(key, 'UNKNOWN')}")
           PY
