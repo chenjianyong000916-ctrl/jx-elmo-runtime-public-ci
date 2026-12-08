@@ -1241,6 +1241,7 @@ jobs:
           const base = '/app/org/default/brand/default';
           let phase = 'browser_launch';
           let responseDiagnostic = null;
+          let browserDiagnostic = null;
           async function main() {
             const browser = await chromium.launch({args: ['--disable-background-networking']});
             try {
@@ -1248,14 +1249,26 @@ jobs:
               const reads = new Set();
               const scripts = new Set();
               const serverFnResponses = [];
+              const navigationResponses = [];
+              const failedRequests = [];
+              const pageErrors = [];
+              let consoleErrorCount = 0;
               await context.route('**/*', route => {
                 const req = route.request();
                 if (new URL(req.url()).origin !== origin) return route.abort();
                 return proof ? route.continue({headers:{...req.headers(), 'x-preview-verify':proof}}) : route.continue();
               });
               const page = await context.newPage();
+              page.setDefaultNavigationTimeout(45000);
               page.on('response', response => {
                 const u = new URL(response.url());
+                if (u.origin === origin && response.request().isNavigationRequest()) {
+                  const location = response.headers()['location'];
+                  let redirectPath = null;
+                  if (location) { try { redirectPath = new URL(location, origin).pathname; } catch {} }
+                  navigationResponses.push({path:u.pathname,status:response.status(),resourceType:response.request().resourceType(),redirectPath});
+                  if (navigationResponses.length > 20) navigationResponses.shift();
+                }
                 if (u.origin === origin && u.pathname.startsWith('/_serverFn/')) {
                   const method = response.request().method();
                   const headers = response.headers();
@@ -1265,10 +1278,72 @@ jobs:
                 }
                 if (u.origin === origin && response.ok() && u.pathname.endsWith('.js')) scripts.add(u.pathname.replace(/%24/gi,'$'));
               });
+              page.on('requestfailed', request => {
+                try {
+                  const u = new URL(request.url());
+                  if (u.origin !== origin) return;
+                  const failure = request.failure()?.errorText || '';
+                  const failureClass =
+                    /TIMED_OUT|TIMEOUT/i.test(failure) ? 'TIMEOUT' :
+                    /CONNECTION_REFUSED/i.test(failure) ? 'CONNECTION_REFUSED' :
+                    /NAME_NOT_RESOLVED|NAME_RESOLUTION/i.test(failure) ? 'DNS_FAILURE' :
+                    /ABORTED/i.test(failure) ? 'ABORTED' : 'OTHER';
+                  failedRequests.push({path:u.pathname,resourceType:request.resourceType(),failureClass});
+                  if (failedRequests.length > 20) failedRequests.shift();
+                } catch {}
+              });
+              page.on('pageerror', error => {
+                pageErrors.push(error && error.name ? error.name : 'Error');
+                if (pageErrors.length > 10) pageErrors.shift();
+              });
+              page.on('console', message => { if (message.type() === 'error') consoleErrorCount++; });
+              async function captureBrowserDiagnostic(label, response) {
+                let dom = {};
+                try {
+                  dom = await Promise.race([
+                    page.evaluate(() => {
+                      const body = document.body?.innerText || '';
+                      return {
+                        currentPath: location.pathname,
+                        readyState: document.readyState,
+                        bodyTextLength: body.length,
+                        loginFormPresent: !!document.querySelector('form input[type="email"], input[autocomplete="username"]'),
+                        signInTextPresent: /sign in|log in/i.test(body.slice(0,4000)),
+                        appMarkerPresent: body.includes('Demo') || body.includes('Dashboard')
+                      };
+                    }),
+                    new Promise(resolve => setTimeout(() => resolve({snapshotTimeout:true}), 2500))
+                  ]);
+                } catch (error) {
+                  dom = {snapshotErrorType:error && error.name ? error.name : 'Error'};
+                }
+                browserDiagnostic = {
+                  mode: learn ? 'local' : 'public_https',
+                  phase: label,
+                  navigationResponseStatus: response ? response.status() : null,
+                  navigationResponses: navigationResponses.slice(-20),
+                  failedRequests: failedRequests.slice(-20),
+                  pageErrors: pageErrors.slice(-10),
+                  consoleErrorCount,
+                  ...dom
+                };
+              }
               phase = 'login_page';
-              await page.goto(origin+'/auth/login');
+              let loginResponse = null;
+              try {
+                loginResponse = await page.goto(origin+'/auth/login',{waitUntil:'domcontentloaded',timeout:45000});
+              } catch (error) {
+                await captureBrowserDiagnostic('login_page', loginResponse);
+                throw error;
+              }
+              await captureBrowserDiagnostic('login_page', loginResponse);
               phase = 'login_redirect';
-              await page.waitForURL(u => u.origin === origin && u.pathname.startsWith('/app'));
+              try {
+                await page.waitForURL(u => u.origin === origin && u.pathname.startsWith('/app'),{timeout:15000});
+              } catch (error) {
+                await captureBrowserDiagnostic('login_redirect', loginResponse);
+                throw error;
+              }
               phase = 'session_check';
               const session = await page.evaluate(async () => (await fetch('/api/auth/get-session')).json());
               assert.equal(session?.user?.email, 'demo@elmohq.com');
@@ -1338,7 +1413,9 @@ jobs:
           }
           main().catch(error => {
             const name = error && typeof error.name === 'string' && /^[A-Za-z]+$/.test(error.name) ? error.name : 'Error';
-            if (responseDiagnostic) fs.writeFileSync(dir+'/browser-diagnostic.json', JSON.stringify(responseDiagnostic));
+            if (browserDiagnostic || responseDiagnostic) {
+              fs.writeFileSync(dir+'/browser-diagnostic.json', JSON.stringify({...browserDiagnostic,...responseDiagnostic}));
+            }
             fs.writeFileSync(dir+'/browser-failure', phase+'|'+name+'\n');
             process.exitCode=1;
           });
@@ -1830,10 +1907,22 @@ jobs:
           import json, sys
           with open(sys.argv[1], encoding="utf-8") as f:
               d = json.load(f)
-          for key in ("mode", "responseHeading", "demoMarker", "preCount", "llmResponseLabel",
-                      "rawOutputLabel", "noResponses", "loadError", "fixturePresent"):
+          for key in ("mode", "phase", "currentPath", "readyState", "bodyTextLength",
+                      "loginFormPresent", "signInTextPresent", "appMarkerPresent",
+                      "navigationResponseStatus", "consoleErrorCount", "responseHeading",
+                      "demoMarker", "preCount", "llmResponseLabel", "rawOutputLabel",
+                      "noResponses", "loadError", "fixturePresent"):
               print(f"browser_response_{key}={d.get(key, 'UNKNOWN')}")
+          nav = d.get("navigationResponses", [])
+          print("browser_navigation_responses=" + ",".join(
+              f"{r.get('path','?')}:{r.get('status','?')}:{r.get('resourceType','?')}:{r.get('redirectPath') or '-'}" for r in nav[:20]
+          ))
           requests = d.get("serverFnResponses", [])
+          failed = d.get("failedRequests", [])
+          print("browser_failed_requests=" + ",".join(
+              f"{r.get('path','?')}:{r.get('resourceType','?')}:{r.get('failureClass','?')}" for r in failed[:20]
+          ))
+          print("browser_page_errors=" + ",".join(d.get("pageErrors", [])[:10]))
           print(f"browser_server_fn_count={len(requests)}")
           print("browser_server_fn_statuses=" + ",".join(
               f"{r.get('method','?')}:{r.get('status','?')}:{r.get('gate','?')}" for r in requests[:20]
