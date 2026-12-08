@@ -1517,7 +1517,46 @@ jobs:
                   break
               time.sleep(1)
           else:
-              diagnostic.update({"url_found": False, "tunnel_ready": False})
+              # Preserve only bounded, allowlisted startup diagnostics. Never print
+              # raw cloudflared logs, URLs, hostnames, IPs, tokens, or credentials.
+              log_path = state / "tunnel.log"
+              log_text = log_path.read_text(errors="replace") if log_path.exists() else ""
+              lower_log = log_text.lower()
+              diagnostic.update({
+                  "url_found": False,
+                  "tunnel_ready": False,
+                  "cloudflared_log_exists": log_path.exists(),
+                  "cloudflared_log_bytes": log_path.stat().st_size if log_path.exists() else 0,
+                  "cloudflared_log_lines": len(log_text.splitlines()),
+                  "cloudflared_log_json_lines": sum(
+                      1 for line in log_text.splitlines()
+                      if line.lstrip().startswith("{") and line.rstrip().endswith("}")
+                  ),
+                  "cloudflared_log_contains_url_marker": "trycloudflare.com" in lower_log,
+                  "cloudflared_error_markers": [
+                      label for label, patterns in {
+                          "QUICK_TUNNEL_CREATE_FAILED": ("failed to create quick tunnel", "error creating quick tunnel"),
+                          "EDGE_CONNECTION_FAILED": ("failed to dial", "unable to reach the origin", "connection refused"),
+                          "DNS_LOOKUP_FAILED": ("no such host", "temporary failure in name resolution", "no address associated"),
+                          "AUTH_OR_PERMISSION_FAILED": ("unauthorized", "forbidden", "authentication failed"),
+                          "INVALID_FLAG_OR_CONFIG": ("unknown flag", "flag provided but not defined", "invalid value"),
+                          "CERTIFICATE_ORIGIN_ERROR": ("origin cert", "certificate error", "x509:"),
+                          "RATE_LIMIT_OR_CAPACITY": ("rate limit", "too many requests", "capacity"),
+                      }.items() if any(pattern in lower_log for pattern in patterns)
+                  ]
+              })
+              try:
+                  pid, expected_ticks = json.loads((state / "tunnel.pid").read_text())
+                  stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                  actual_ticks = stat[19]
+                  process_state = stat[0]
+                  diagnostic["cloudflared_pid_recorded"] = True
+                  diagnostic["cloudflared_process_state"] = process_state
+                  diagnostic["cloudflared_process_alive"] = actual_ticks == str(expected_ticks) and process_state != "Z"
+              except Exception:
+                  diagnostic["cloudflared_pid_recorded"] = (state / "tunnel.pid").exists()
+                  diagnostic["cloudflared_process_state"] = "NOT_RUNNING_OR_UNREADABLE"
+                  diagnostic["cloudflared_process_alive"] = False
               (state / "tunnel-ready-diagnostic.json").write_text(json.dumps(diagnostic, sort_keys=True))
               raise SystemExit(1)
           host = urlsplit(match[0]).hostname
@@ -1620,9 +1659,12 @@ jobs:
           import json, sys
           with open(sys.argv[1], encoding="utf-8") as f:
               d = json.load(f)
-          for key in ("url_found", "tunnel_ready", "ready_http_status", "ready_attempt",
-                      "registered_connection_markers", "edge_dns_error_marker",
-                      "doh_cloudflare_status", "doh_cloudflare_a_answer_count",
+          for key in ("url_found", "tunnel_ready", "cloudflared_log_exists",
+                      "cloudflared_log_bytes", "cloudflared_log_lines", "cloudflared_log_json_lines",
+                      "cloudflared_log_contains_url_marker", "cloudflared_error_markers",
+                      "cloudflared_pid_recorded", "cloudflared_process_state", "cloudflared_process_alive",
+                      "ready_http_status", "ready_attempt", "registered_connection_markers",
+                      "edge_dns_error_marker", "doh_cloudflare_status", "doh_cloudflare_a_answer_count",
                       "doh_google_status", "doh_google_a_answer_count", "doh_positive_resolver",
                       "doh_status", "doh_a_answer_count", "public_dns_ready", "doh_attempt",
                       "doh_cloudflare_error_type", "doh_cloudflare_errno",
