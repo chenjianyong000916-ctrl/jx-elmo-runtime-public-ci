@@ -1241,6 +1241,7 @@ jobs:
           const base = '/app/org/default/brand/default';
           let phase = 'browser_launch';
           let responseDiagnostic = null;
+          let browserDiagnostic = null;
           async function main() {
             const browser = await chromium.launch({args: ['--disable-background-networking']});
             try {
@@ -1248,14 +1249,26 @@ jobs:
               const reads = new Set();
               const scripts = new Set();
               const serverFnResponses = [];
+              const navigationResponses = [];
+              const failedRequests = [];
+              const pageErrors = [];
+              let consoleErrorCount = 0;
               await context.route('**/*', route => {
                 const req = route.request();
                 if (new URL(req.url()).origin !== origin) return route.abort();
                 return proof ? route.continue({headers:{...req.headers(), 'x-preview-verify':proof}}) : route.continue();
               });
               const page = await context.newPage();
+              page.setDefaultNavigationTimeout(45000);
               page.on('response', response => {
                 const u = new URL(response.url());
+                if (u.origin === origin && response.request().isNavigationRequest()) {
+                  const location = response.headers()['location'];
+                  let redirectPath = null;
+                  if (location) { try { redirectPath = new URL(location, origin).pathname; } catch {} }
+                  navigationResponses.push({path:u.pathname,status:response.status(),resourceType:response.request().resourceType(),redirectPath});
+                  if (navigationResponses.length > 20) navigationResponses.shift();
+                }
                 if (u.origin === origin && u.pathname.startsWith('/_serverFn/')) {
                   const method = response.request().method();
                   const headers = response.headers();
@@ -1263,12 +1276,1105 @@ jobs:
                   serverFnResponses.push({method, status:response.status(), gate});
                   if (response.ok() && method === 'GET' && /^\/_serverFn\/[\w-]+$/.test(u.pathname)) reads.add(u.pathname);
                 }
-                if (u.origin === origin && response.ok() && u.pathname.endsWith('.js')) scripts.add(u.pathname.replace(/%24/gi,'$'));
+                if (u.origin === origin && response.ok() && u.pathname.endsWith('.js')) scripts.add(u.pathname.replace(/%24/gi,'
+              phase = 'session_check';
+              const session = await page.evaluate(async () => (await fetch('/api/auth/get-session')).json());
+              assert.equal(session?.user?.email, 'demo@elmohq.com');
+              assert.equal(session.user.role, 'user');
+              phase = 'brand_home';
+              await page.goto(origin+base);
+              phase = 'brand_demo_marker';
+              await page.getByText('Demo',{exact:true}).first().waitFor();
+              // Exercise client navigation as well as direct SSR entry to a seeded brand.
+              const detail = 'prompts/00000000-0000-4000-8000-000000000001';
+              for (const segment of learn ? ['visibility','responses','citations','prompts',detail,'share-of-voice','sentiment','opportunities','query-fan-out'] : ['prompts','responses',detail]) {
+                const target = base+'/'+segment;
+                const destination = segment === 'prompts' ? base+'/visibility' : target;
+                const label = segment === detail ? 'prompt_detail' : segment;
+                phase = 'navigation_'+label;
+                const link = page.locator('a[href="'+target+'"]').first();
+                if (await link.isVisible()) await link.click(); else await page.goto(origin+target);
+                phase = 'url_'+label;
+                await page.waitForURL(u => u.origin === origin && u.pathname.replace(/\/$/,'') === destination);
+                phase = 'demo_marker_'+label;
+                await page.getByText('Demo',{exact:true}).first().waitFor();
+                if (destination === base+'/visibility') {
+                  phase = 'visibility_heading';
+                  await page.getByRole('heading',{name:'Visibility',exact:true}).first().waitFor();
+                }
+                if (segment === 'responses') {
+                  phase = 'response_fixture';
+                  try {
+                    await page.locator('pre').filter({hasText:/Several platforms offer AI visibility tracking/}).first().waitFor();
+                  } catch (error) {
+                    const dom = await page.evaluate(() => {
+                      const body = document.body.innerText;
+                      return {
+                        responseHeading: Array.from(document.querySelectorAll('h1')).some(el => el.textContent?.trim() === 'Responses'),
+                        demoMarker: body.includes('Demo'),
+                        preCount: document.querySelectorAll('pre').length,
+                        llmResponseLabel: body.includes('LLM Response'),
+                        rawOutputLabel: body.includes('Raw Output'),
+                        noResponses: body.includes('No responses for the selected filters yet. Responses appear once your prompts have been run.') ||
+                          body.includes('No responses match the selected filters in this period.'),
+                        loadError: body.includes("Couldn't load responses right now. Reload the page to try again."),
+                        fixturePresent: body.includes('Several platforms offer AI visibility tracking')
+                      };
+                    });
+                    responseDiagnostic = {
+                      mode: learn ? 'local' : 'public_https',
+                      ...dom,
+                      serverFnResponses: serverFnResponses.slice(-20)
+                    };
+                    throw error;
+                  }
+                }
+                if (segment === detail) {
+                  phase = 'prompt_detail_heading';
+                  await page.getByRole('heading',{level:1, exact:true, name:'What is the best AI monitoring tool for tracking brand visibility?'}).waitFor();
+                }
+                phase = 'networkidle_'+label;
+                await page.waitForLoadState('networkidle');
+              }
+              if (learn) {
+                assert(reads.size > 0 && scripts.size > 0);
+                fs.writeFileSync(dir+'/reads', JSON.stringify([...reads]));
+                fs.writeFileSync(dir+'/scripts', JSON.stringify([...scripts]));
+              }
+            } finally { await browser.close(); }
+            if (!learn) fs.writeFileSync(dir+'/browser-pass','PASS');
+          }
+          main().catch(error => {
+            const name = error && typeof error.name === 'string' && /^[A-Za-z]+$/.test(error.name) ? error.name : 'Error';
+            if (browserDiagnostic || responseDiagnostic) {
+              fs.writeFileSync(dir+'/browser-diagnostic.json', JSON.stringify({...browserDiagnostic,...responseDiagnostic}));
+            }
+            fs.writeFileSync(dir+'/browser-failure', phase+'|'+name+'\n');
+            process.exitCode=1;
+          });
+          JS
+          node "$WORK/e2e/preview-browser.cjs" learn
+          }
+          stage learn elmo learn
+          # Remove the write-capable setup web service before obtaining the public hostname.
+          runtime remove_local elmo
+
+      - name: Start a closed gateway and obtain an unpublished HTTPS hostname
+        if: success() && steps.local_web.outcome == 'success' && inputs.run_mode == 'preview'
+        run: |
+          source "$STATE/stage.sh" 2>/dev/null || {
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          }
+          tunnel_start() {
+          cd "$STATE"
+          curl -fsSL --retry 3 --max-time 90 \
+            https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-amd64 -o cloudflared
+          echo '56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf  cloudflared' | sha256sum --check --status
+          chmod 0700 cloudflared
+          python3 -I -c 'import secrets; from pathlib import Path; Path("proof").write_text(secrets.token_hex(32))'
+          mkdir tunnel-home
+          cat > gate.py <<'PY'
+          import hmac, http.client, json, math, os, re, time
+          from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+          from pathlib import Path
+          from urllib.parse import urljoin, urlsplit
+          state = Path(os.environ["STATE"])
+          assets = set(json.loads((state / "assets").read_text()))
+          scripts = set(json.loads((state / "scripts").read_text()))
+          assets = {path for path in assets if not path.endswith(".js") or path in scripts}
+          reads = set(json.loads((state / "reads").read_text()))
+          proof = (state / "proof").read_text()
+          pages = {"/", "/app", "/auth/login", "/auth/register", "/api/health", "/api/manifest", "/api/auth/get-session"}
+          brand = r"/app/org/[A-Za-z0-9_-]+/brand/[A-Za-z0-9_-]+"
+          tab = r"visibility|responses|citations|prompts|share-of-voice|sentiment|opportunities|query-fan-out"
+          prompt = r"prompts/[0-9a-f]{8}(?:-[0-9a-f]{4}){3}-[0-9a-f]{12}"
+          browse = re.compile(rf"(?:{brand}(?:/(?:{tab}|{prompt}))?|/app/org/[A-Za-z0-9_-]+)")
+          login = "/api/auth/sign-in/email"
+          def route(method, path):
+              if not re.fullmatch(r"/[A-Za-z0-9_.$/-]*", path) or "//" in path or any(x.startswith(".") for x in path.split("/")):
+                  return None
+              if method == "POST":
+                  return "login" if path == login else None
+              if method not in ("GET", "HEAD"):
+                  return None
+              if path in assets:
+                  return "asset"
+              if path in reads or (path.rstrip("/") or "/") in pages:
+                  return "app"
+              if browse.fullmatch(path.rstrip("/")) and not {"new","edit","settings","admin"}.intersection(path.lower().split("/")):
+                  return "app"
+              return None
+          def phase(presented):
+              try:
+                  host = urlsplit((state / "url").read_text()).hostname
+                  if not host or not re.fullmatch(r"[a-z0-9-]+\.trycloudflare\.com", host):
+                      return None
+                  if (state / "closed").exists():
+                      return None
+                  deadline = state / "deadline"
+                  if deadline.exists():
+                      left = float(deadline.read_text()) - time.monotonic()
+                      return host if math.isfinite(left) and 0 < left <= 3600 else None
+                  if (state / "verify").is_file() and hmac.compare_digest(presented, proof):
+                      return host
+              except (OSError, ValueError):
+                  pass
+              return None
+          class Gate(BaseHTTPRequestHandler):
+              server_version = "Preview"
+              sys_version = ""
+              def log_message(self, *args): pass
+              def setup(self):
+                  super().setup()
+                  self.connection.settimeout(12)
+              def common(self, result):
+                  self.send_header("Cache-Control", "private, no-store, max-age=0")
+                  self.send_header("Cloudflare-CDN-Cache-Control", "no-store")
+                  self.send_header("Referrer-Policy", "no-referrer")
+                  self.send_header("X-Content-Type-Options", "nosniff")
+                  self.send_header("X-Elmo-Gate", result)
+              def refuse(self, status, result):
+                  self.send_response(status)
+                  self.common(result)
+                  self.send_header("Content-Length", "0")
+                  self.end_headers()
+              def serve(self):
+                  host = phase(self.headers.get("X-Preview-Verify",""))
+                  if not host:
+                      return self.refuse(503, "closed")
+                  origin = "https://" + host
+                  raw = self.requestline.split(" ", 2)[1]
+                  path, _, query = raw.partition("?")
+                  if "%24" in path and path.replace("%24", "$") in assets:
+                      path = path.replace("%24", "$")
+                  kind = route(self.command, path)
+                  if not kind or len(raw) > 16384 or self.headers.get("Transfer-Encoding"):
+                      return self.refuse(403, "denied")
+                  headers = {k:v for k,v in self.headers.items() if k.lower() in
+                             {"accept", "accept-language", "cookie", "content-type", "user-agent",
+                              "origin", "referer", "sec-fetch-site"}
+                             or k.lower().startswith(("x-tsr-", "x-tss-"))}
+                  headers.update({"Host":host, "X-Forwarded-Proto":"https", "X-Forwarded-Host":host,
+                                  "Accept-Encoding":"identity"})
+                  body = None
+                  if kind == "login":
+                      lengths = self.headers.get_all("Content-Length", [])
+                      if len(lengths) != 1 or not re.fullmatch(r"[0-9]{1,4}", lengths[0]) or not 0 < int(lengths[0]) <= 2048:
+                          return self.refuse(403, "denied")
+                      if self.headers.get("Origin") != origin or self.headers.get_content_type() != "application/json" or query:
+                          return self.refuse(403, "denied")
+                      try:
+                          submitted = json.loads(self.rfile.read(int(lengths[0])))
+                      except (ValueError, UnicodeError):
+                          return self.refuse(403, "denied")
+                      identity = {"email":"demo@elmohq.com", "password":"demo"}
+                      if submitted != identity:
+                          return self.refuse(403, "denied")
+                      body = json.dumps(identity).encode()
+                      headers["Origin"] = origin
+                  elif self.headers.get("Content-Length","0") != "0":
+                      return self.refuse(403, "denied")
+                  conn = http.client.HTTPConnection("127.0.0.1", 1518, timeout=15)
+                  try:
+                      conn.request(self.command, path if kind == "asset" else raw, body, headers)
+                      reply = conn.getresponse()
+                      if reply.status >= 400:
+                          return self.refuse(reply.status, "upstream-refused")
+                      location = reply.getheader("Location")
+                      if location and urlsplit(urljoin(origin, location))[:2] != ("https",host):
+                          return self.refuse(502, "unavailable")
+                      data = reply.read(32*1024*1024 + 1)
+                      if len(data) > 32*1024*1024:
+                          return self.refuse(502, "unavailable")
+                      self.send_response(reply.status)
+                      for k,v in reply.getheaders():
+                          if k.lower() in {"content-type","content-encoding","location","set-cookie","vary"} or k.lower().startswith(("x-tsr-","x-tss-")):
+                              self.send_header(k,v)
+                      self.common("demo")
+                      self.send_header("Content-Security-Policy", "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; font-src 'self' data:; connect-src 'self'; frame-ancestors 'none'; object-src 'none'; base-uri 'self'; form-action 'self'")
+                      self.send_header("Content-Length", str(len(data)))
+                      self.end_headers()
+                      if self.command != "HEAD":
+                          self.wfile.write(data)
+                  except (OSError, http.client.HTTPException):
+                      self.close_connection = True
+                      return self.refuse(502, "unavailable")
+                  finally:
+                      conn.close()
+              do_HEAD = do_GET = do_POST = do_PUT = do_PATCH = do_DELETE = do_OPTIONS = serve
+          if __name__ == "__main__":
+              ThreadingHTTPServer(("127.0.0.1", 18443), Gate).serve_forever()
+          PY
+          python3 -I spawn.py gate python3 -I "$STATE/gate.py"
+          for i in {1..20}; do
+            if [[ "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18443/)" == 503 ]]; then break; fi
+            sleep 1
+          done
+          test "$(curl -s -o /dev/null -w '%{http_code}' http://127.0.0.1:18443/)" = 503
+          HOME="$STATE/tunnel-home" python3 -I spawn.py tunnel "$STATE/cloudflared" tunnel \
+            --no-autoupdate --metrics 127.0.0.1:18444 --url http://127.0.0.1:18443 --output json
+          python3 -I - <<'PY'
+          import ipaddress, json, re, socket, time
+          from pathlib import Path
+          from urllib.parse import urlencode, urlsplit
+          from urllib.request import Request, urlopen
+          state = Path(".")
+          diagnostic = {}
+          for _ in range(90):
+              match = re.search(r"https://[a-z0-9-]+\.trycloudflare\.com\b", Path("tunnel.log").read_text(errors="replace"))
+              if match:
+                  Path("url").write_text(match[0])
+                  break
+              time.sleep(1)
+          else:
+              # Preserve only bounded, allowlisted startup diagnostics. Never print
+              # raw cloudflared logs, URLs, hostnames, IPs, tokens, or credentials.
+              log_path = state / "tunnel.log"
+              log_text = log_path.read_text(errors="replace") if log_path.exists() else ""
+              lower_log = log_text.lower()
+              diagnostic.update({
+                  "url_found": False,
+                  "tunnel_ready": False,
+                  "cloudflared_log_exists": log_path.exists(),
+                  "cloudflared_log_bytes": log_path.stat().st_size if log_path.exists() else 0,
+                  "cloudflared_log_lines": len(log_text.splitlines()),
+                  "cloudflared_log_json_lines": sum(
+                      1 for line in log_text.splitlines()
+                      if line.lstrip().startswith("{") and line.rstrip().endswith("}")
+                  ),
+                  "cloudflared_log_contains_url_marker": "trycloudflare.com" in lower_log,
+                  "cloudflared_error_markers": [
+                      label for label, patterns in {
+                          "QUICK_TUNNEL_CREATE_FAILED": ("failed to create quick tunnel", "error creating quick tunnel"),
+                          "EDGE_CONNECTION_FAILED": ("failed to dial", "unable to reach the origin", "connection refused"),
+                          "DNS_LOOKUP_FAILED": ("no such host", "temporary failure in name resolution", "no address associated"),
+                          "AUTH_OR_PERMISSION_FAILED": ("unauthorized", "forbidden", "authentication failed"),
+                          "INVALID_FLAG_OR_CONFIG": ("unknown flag", "flag provided but not defined", "invalid value"),
+                          "CERTIFICATE_ORIGIN_ERROR": ("origin cert", "certificate error", "x509:"),
+                          "RATE_LIMIT_OR_CAPACITY": ("rate limit", "too many requests", "capacity"),
+                      }.items() if any(pattern in lower_log for pattern in patterns)
+                  ]
+              })
+              try:
+                  pid, expected_ticks = json.loads((state / "tunnel.pid").read_text())
+                  stat = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                  actual_ticks = stat[19]
+                  process_state = stat[0]
+                  diagnostic["cloudflared_pid_recorded"] = True
+                  diagnostic["cloudflared_process_state"] = process_state
+                  diagnostic["cloudflared_process_alive"] = actual_ticks == str(expected_ticks) and process_state != "Z"
+              except Exception:
+                  diagnostic["cloudflared_pid_recorded"] = (state / "tunnel.pid").exists()
+                  diagnostic["cloudflared_process_state"] = "NOT_RUNNING_OR_UNREADABLE"
+                  diagnostic["cloudflared_process_alive"] = False
+              (state / "tunnel-ready-diagnostic.json").write_text(json.dumps(diagnostic, sort_keys=True))
+              raise SystemExit(1)
+          host = urlsplit(match[0]).hostname
+          diagnostic["url_found"] = True
+          # A printed Quick Tunnel URL is not proof that cloudflared has registered
+          # an edge connection. Wait for the documented local /ready endpoint.
+          ready = False
+          for attempt in range(90):
+              try:
+                  with urlopen("http://127.0.0.1:18444/ready", timeout=2) as response:
+                      diagnostic["ready_http_status"] = response.status
+                      if response.status == 200:
+                          ready = True
+                          diagnostic["ready_attempt"] = attempt + 1
+                          break
+              except Exception as exc:
+                  diagnostic["ready_error_type"] = type(exc).__name__
+                  diagnostic["ready_errno"] = getattr(exc, "errno", None)
+              time.sleep(1)
+          diagnostic["tunnel_ready"] = ready
+          log = Path("tunnel.log").read_text(errors="replace")
+          diagnostic["registered_connection_markers"] = log.count("Registered tunnel connection")
+          diagnostic["edge_dns_error_marker"] = "error looking up cloudflare edge ips" in log.lower()
+          if not ready:
+              (state / "tunnel-ready-diagnostic.json").write_text(json.dumps(diagnostic, sort_keys=True))
+              raise SystemExit(2)
+          # A Quick Tunnel hostname may not be resolvable immediately. Check two
+          # independent public recursive resolvers, and wait up to five minutes.
+          # Do not perform the runner's OS lookup until at least one public resolver
+          # confirms an A record, avoiding a premature negative-cache entry.
+          resolvers = {
+              "cloudflare": "https://cloudflare-dns.com/dns-query?",
+              "google": "https://dns.google/resolve?"
+          }
+          doh_ready = False
+          for attempt in range(300):
+              for provider, endpoint in resolvers.items():
+                  try:
+                      query = urlencode({"name": host, "type": "A"})
+                      request = Request(
+                          endpoint + query,
+                          headers={"accept": "application/dns-json", "cache-control": "no-cache"}
+                      )
+                      with urlopen(request, timeout=5) as response:
+                          answer = json.loads(response.read(65536))
+                      status = answer.get("Status")
+                      ips = []
+                      for row in answer.get("Answer", []):
+                          if row.get("type") == 1:
+                              try:
+                                  ips.append(str(ipaddress.IPv4Address(row.get("data", ""))))
+                              except ipaddress.AddressValueError:
+                                  pass
+                      diagnostic[f"doh_{provider}_status"] = status
+                      diagnostic[f"doh_{provider}_a_answer_count"] = len(set(ips))
+                      if status == 0 and ips:
+                          doh_ready = True
+                          diagnostic["doh_positive_resolver"] = provider
+                          diagnostic["doh_attempt"] = attempt + 1
+                          diagnostic["doh_status"] = status
+                          diagnostic["doh_a_answer_count"] = len(set(ips))
+                          break
+                  except Exception as exc:
+                      diagnostic[f"doh_{provider}_error_type"] = type(exc).__name__
+                      diagnostic[f"doh_{provider}_errno"] = getattr(exc, "errno", None)
+              if doh_ready:
+                  break
+              time.sleep(1)
+          diagnostic["public_dns_ready"] = doh_ready
+          if not doh_ready:
+              (state / "tunnel-ready-diagnostic.json").write_text(json.dumps(diagnostic, sort_keys=True))
+              raise SystemExit(3)
+          # Only now ask the runner's normal resolver. If its resolver has a
+          # cached NXDOMAIN, allow time for it to expire before abandoning preview.
+          os_dns_ready = False
+          for attempt in range(30):
+              try:
+                  records = socket.getaddrinfo(host, 443, type=socket.SOCK_STREAM)
+                  diagnostic["os_dns_address_count"] = len(records)
+                  os_dns_ready = bool(records)
+                  if os_dns_ready:
+                      diagnostic["os_dns_attempt"] = attempt + 1
+                      break
+              except OSError as exc:
+                  diagnostic["os_dns_error_type"] = type(exc).__name__
+                  diagnostic["os_dns_errno"] = getattr(exc, "errno", None)
+              time.sleep(1)
+          diagnostic["os_dns_ready"] = os_dns_ready
+          (state / "tunnel-ready-diagnostic.json").write_text(json.dumps(diagnostic, sort_keys=True))
+          if not os_dns_ready:
+              raise SystemExit(4)
+          PY
+          }
+          set +e
+          ( stage tunnel none tunnel_start )
+          tunnel_rc=$?
+          set -e
+          if [[ -f "$STATE/tunnel-ready-diagnostic.json" ]]; then
+            python3 -I - "$STATE/tunnel-ready-diagnostic.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              d = json.load(f)
+          for key in ("url_found", "tunnel_ready", "cloudflared_log_exists",
+                      "cloudflared_log_bytes", "cloudflared_log_lines", "cloudflared_log_json_lines",
+                      "cloudflared_log_contains_url_marker", "cloudflared_error_markers",
+                      "cloudflared_pid_recorded", "cloudflared_process_state", "cloudflared_process_alive",
+                      "ready_http_status", "ready_attempt", "registered_connection_markers",
+                      "edge_dns_error_marker", "doh_cloudflare_status", "doh_cloudflare_a_answer_count",
+                      "doh_google_status", "doh_google_a_answer_count", "doh_positive_resolver",
+                      "doh_status", "doh_a_answer_count", "public_dns_ready", "doh_attempt",
+                      "doh_cloudflare_error_type", "doh_cloudflare_errno",
+                      "doh_google_error_type", "doh_google_errno",
+                      "os_dns_ready", "os_dns_address_count", "os_dns_attempt",
+                      "os_dns_error_type", "os_dns_errno"):
+              print(f"tunnel_{key}={d.get(key, 'UNKNOWN')}")
+          PY
+          fi
+          if (( tunnel_rc != 0 )); then exit "$tunnel_rc"; fi
+
+
+      - name: Verify the closed gate and the accepted Demo over real HTTPS
+        if: success() && steps.local_web.outcome == 'success' && inputs.run_mode == 'preview'
+        run: |
+          source "$STATE/stage.sh" 2>/dev/null || {
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          }
+          closed() {
+          cd "$STATE"
+          cat > check-https.py <<'PY'
+          import http.client, json, secrets, sys, time
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          origin = Path("url").read_text()
+          host = urlsplit(origin).hostname
+          phase = "unknown"
+          last_probe = {}
+          def check(method, path, expected, marker, *, verify=False, data=None):
+              headers = {"Cache-Control": "no-cache"}
+              if verify:
+                  headers["X-Preview-Verify"] = Path("proof").read_text()
+              if data is not None:
+                  headers.update({"Content-Type": "application/json", "Origin": origin})
+              conn = http.client.HTTPSConnection(host, timeout=12)
+              try:
+                  conn.request(method, path, data, headers)
+                  r = conn.getresponse()
+                  actual = (r.status, r.getheader("X-Elmo-Gate"))
+                  last_probe.update({
+                      "http_status": r.status,
+                      "gate": r.getheader("X-Elmo-Gate"),
+                      "cf_ray_present": bool(r.getheader("CF-Ray")),
+                      "cache_no_store": "no-store" in r.getheader("Cache-Control", ""),
+                      "error_type": None,
+                      "errno": None
+                  })
+                  if actual != (expected, marker):
+                      raise AssertionError("HTTP_GATE_MISMATCH")
+                  if "no-store" not in r.getheader("Cache-Control", ""):
+                      raise AssertionError("CACHE_CONTROL_MISSING")
+                  if marker == "demo" and json.loads(r.read(2048)) != {"status":"ok"}:
+                      raise AssertionError("HEALTH_BODY_MISMATCH")
+              except Exception as exc:
+                  last_probe.update({
+                      "error_type": type(exc).__name__,
+                      "errno": getattr(exc, "errno", None)
+                  })
+                  if sys.argv[1] != "closed":
+                      Path("https-check-failure").write_text(phase+"|"+type(exc).__name__+"\n")
+                  raise
+              finally:
+                  conn.close()
+          fresh = "/api/health?check=" + secrets.token_hex(8)
+          if sys.argv[1] == "closed":
+              phase = "closed_gate_probe"
+              for attempt in range(30):
+                  try:
+                      check("GET", fresh, 503, "closed")
+                      break
+                  except (AssertionError, OSError, http.client.HTTPException):
+                      last_probe["attempt"] = attempt + 1
+                      time.sleep(2)
+              else:
+                  Path("https-closed-diagnostic.json").write_text(json.dumps(last_probe, sort_keys=True))
+                  raise SystemExit(1)
+          elif sys.argv[1] == "verify":
+              phase = "gate_closed_probe"
+              check("GET", fresh, 503, "closed")
+              phase = "health_over_https"
+              check("GET", fresh, 200, "demo", verify=True)
+              denied_gets = (
+                  ("deny_admin", "/admin"),
+                  ("deny_org_settings", "/app/org/default/settings"),
+                  ("deny_brand_settings", "/app/org/default/brand/default/settings/brand"),
+                  ("deny_prompt_edit", "/app/org/default/brand/default/prompts/edit"),
+                  ("deny_api_brands", "/api/v1/brands"),
+                  ("deny_admin_users", "/api/auth/admin/list-users"),
+                  ("deny_git_config", "/.git/config"),
+                  ("deny_source", "/apps/web/src/routes/index.tsx"),
+                  ("deny_source_map", "/assets/preview.js.map"),
+              )
+              for label, path in denied_gets:
+                  phase = label
+                  check("GET", path, 403, "denied", verify=True)
+              denied_writes = (
+                  ("deny_post_prompt", "POST", "/api/v1/prompts"),
+                  ("deny_patch_brand", "PATCH", "/api/v1/brands/default"),
+                  ("deny_delete_competitor", "DELETE", "/api/v1/competitors/default"),
+              )
+              for label, method, path in denied_writes:
+                  phase = label
+                  check(method, path, 403, "denied", verify=True)
+              phase = "deny_invalid_login"
+              check("POST", "/api/auth/sign-in/email", 403, "denied", verify=True,
+                    data='{"email":"other@example.test","password":"synthetic"}')
+          elif sys.argv[1] == "public":
+              phase = "public_health"
+              check("GET", fresh, 200, "demo")
+          else:
+              raise SystemExit(1)
+          PY
+          python3 -I check-https.py closed
+          }
+          set +e
+          ( stage https_closed none closed )
+          closed_rc=$?
+          set -e
+          if [[ -f "$STATE/https-closed-diagnostic.json" ]]; then
+            python3 -I - "$STATE/https-closed-diagnostic.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              d = json.load(f)
+          for key in ("attempt", "http_status", "gate", "cf_ray_present", "cache_no_store", "error_type", "errno"):
+              print(f"https_closed_{key}={d.get(key, 'UNKNOWN')}")
+          PY
+          fi
+          if (( closed_rc != 0 )); then exit "$closed_rc"; fi
+          runtime recreate_demo elmo
+          verify_https() {
+          health 1518 40
+          printf 'PASS\n' > "$STATE/verify-demo-health"
+          cd "$STATE"
+          touch verify
+          python3 -I check-https.py verify
+          printf 'PASS\n' > "$STATE/verify-https-before-browser"
+          node "$WORK/e2e/preview-browser.cjs" verify
+          python3 -I check-https.py verify
+          printf 'PASS\n' > "$STATE/verify-https-after-browser"
+          }
+          report_https_verify() {
+            for marker in verify-demo-health verify-https-before-browser browser-pass verify-https-after-browser; do
+              if [[ -f "$STATE/$marker" ]]; then printf 'https_verify_marker=%s PASS\n' "$marker"; fi
+            done
+            if [[ -f "$STATE/https-check-failure" ]]; then
+              IFS='|' read -r phase error < "$STATE/https-check-failure" || :
+              if [[ "$phase" =~ ^[a-z0-9_]+$ && "$error" =~ ^[A-Za-z]+$ ]]; then
+                printf 'https_check_failure_phase=%s error_type=%s\n' "$phase" "$error"
+              else
+                printf 'https_check_failure_phase=UNKNOWN error_type=UNKNOWN\n'
+              fi
+            fi
+            if [[ -f "$STATE/browser-failure" ]]; then
+              IFS='|' read -r phase error < "$STATE/browser-failure" || :
+              if [[ "$phase" =~ ^[a-z0-9_]+$ && "$error" =~ ^[A-Za-z]+$ ]]; then
+                printf 'browser_failure_phase=%s error_type=%s\n' "$phase" "$error"
+              else
+                printf 'browser_failure_phase=UNKNOWN error_type=UNKNOWN\n'
+              fi
+            fi
+            if [[ -f "$STATE/browser-diagnostic.json" ]]; then
+              python3 -I - "$STATE/browser-diagnostic.json" <<'PY'
+          import json, sys
+          with open(sys.argv[1], encoding="utf-8") as f:
+              d = json.load(f)
+          for key in ("mode", "responseHeading", "demoMarker", "preCount", "llmResponseLabel",
+                      "rawOutputLabel", "noResponses", "loadError", "fixturePresent"):
+              print(f"browser_response_{key}={d.get(key, 'UNKNOWN')}")
+          requests = d.get("serverFnResponses", [])
+          print(f"browser_server_fn_count={len(requests)}")
+          print("browser_server_fn_statuses=" + ",".join(
+              f"{r.get('method','?')}:{r.get('status','?')}:{r.get('gate','?')}" for r in requests[:20]
+          ))
+          from collections import Counter
+          gate_counts = Counter(r.get("gate", "missing") for r in requests)
+          print("browser_server_fn_gate_counts=" + ",".join(
+              f"{key}:{gate_counts[key]}" for key in sorted(gate_counts)
+          ))
+          PY
+            fi
+            if [[ ! -f "$STATE/verify-demo-health" ]]; then
+              printf 'https_verify_last_completed=before_demo_health\n'
+            elif [[ ! -f "$STATE/verify-https-before-browser" ]]; then
+              printf 'https_verify_last_completed=demo_health\n'
+            elif [[ ! -f "$STATE/browser-pass" && ! -f "$STATE/browser-failure" ]]; then
+              printf 'https_verify_last_completed=python_https_checks\n'
+            elif [[ -f "$STATE/browser-failure" ]]; then
+              printf 'https_verify_last_completed=browser_check_failed\n'
+            elif [[ ! -f "$STATE/verify-https-after-browser" ]]; then
+              printf 'https_verify_last_completed=browser_passed\n'
+            fi
+          }
+          # Do not invoke stage() as an if-condition: Bash disables errexit inside
+          # functions called from conditional contexts, which can mask a failed browser test.
+          set +e
+          ( stage https_verify elmo verify_https )
+          rc=$?
+          set -e
+          report_https_verify
+          exit "$rc"
+
+      - name: Publish the verified URL and keep the preview open for one hour
+        if: success() && steps.local_web.outcome == 'success' && inputs.run_mode == 'preview'
+        run: |
+          source "$STATE/stage.sh" 2>/dev/null || {
+            rc=$?; printf 'stage=bootstrap db=none exit_code=%d class=BOOTSTRAP_FAILED\n' "$rc"; exit "$rc"
+          }
+          publish() {
+          cd "$STATE"
+          python3 -I - <<'PY'
+          import os, re, time
+          from pathlib import Path
+          now = time.monotonic()
+          # Reserve time inside the job's 120 minutes for teardown and a terminal HTTPS probe.
+          assert now - float(Path("start").read_text()) < 53 * 60
+          url = Path("url").read_text()
+          assert re.fullmatch(r"https://[a-z0-9-]+\.trycloudflare\.com",url)
+          Path("deadline.new").write_text(str(now + 3600))
+          Path("deadline.new").replace("deadline")
+          with open(os.environ["GITHUB_STEP_SUMMARY"], "a") as summary:
+              summary.write(f"## Verified read-only Elmo Demo\n\n[Open the synthetic Demo]({url})\n\n"
+                            "Local setup, Demo setup and 17 Demo cases passed. "
+                            "Public HTTPS sign-in and gateway restrictions verified. Available for 60 minutes.\n")
+          PY
+          }
+          stage publish none publish
+          url="$(cat "$STATE/url" 2>/dev/null)"
+          [[ "$url" =~ ^https://[a-z0-9-]+\.trycloudflare\.com$ ]]
+          printf '::notice title=Verified temporary Demo::%s\n' "$url"
+          monitor() {
+          cd "$STATE"
+          failures=0
+          while true; do
+            left="$(python3 -c 'import math,time; print(math.ceil(float(open("deadline").read())-time.monotonic()))')"
+            (( left > 0 )) || break
+            if python3 -I check-https.py public; then failures=0; else failures=$((failures+1)); fi
+            if (( failures >= 3 )); then exit 1; fi
+            sleep "$((left < 45 ? left : 45))"
+          done
+          }
+          stage monitor none monitor
+
+      - name: Close access and verify all temporary resources and the public endpoint
+        if: always()
+        run: |
+          umask 077
+          echo 'TMPDIR=/tmp' >> "$GITHUB_ENV"
+          # Cleanup also runs if bootstrap failed. Never depend on a writable log to close access.
+          log=/dev/null
+          if [[ -d "$RUNNER_TEMP/elmo-preview" && ! -L "$RUNNER_TEMP/elmo-preview" ]]; then
+            log="$(mktemp "$RUNNER_TEMP/elmo-preview/cleanup.XXXXXX" 2>/dev/null)" || log=/dev/null
+          fi
+          if python3 -I - 3>&1 2>/dev/null >"$log" 2>&1 <<'PY'
+          import hashlib, http.client, json, os, re, shutil, signal, socket, subprocess, time
+          from pathlib import Path
+          from urllib.parse import urlsplit
+          temp = Path(os.environ["RUNNER_TEMP"]).resolve(strict=True)
+          state, root = temp / "elmo-preview", temp / "elmo-b1"
+          project = os.environ["COMPOSE_PROJECT_NAME"]
+          assert re.fullmatch(r"jx-elmo-demo-[0-9]+-[0-9]+", project)
+          assert all(p.parent == temp and not p.is_symlink() for p in (state, root))
+          problems = []
+          def checked(label, fn):
+              try:
+                  fn()
+              except Exception as ex:
+                  code = ex.returncode if isinstance(ex,subprocess.CalledProcessError) else 1
+                  problems.append((label, code if code > 0 else 128-code))
+          def docker(*args):
+              return subprocess.check_output(["docker", *args], text=True).strip()
+          def require(condition):
+              if not condition: raise RuntimeError("verification")
+          url = (state / "url").read_text() if (state / "url").is_file() else ""
+          if state.exists():
+              (state / "closed").touch()
+          def stop(name):
+              record = state / (name + ".pid")
+              if not record.exists(): return
+              pid, start = json.loads(record.read_text())
+              def live():
+                  try:
+                      fields = Path(f"/proc/{pid}/stat").read_text().rsplit(")", 1)[1].split()
+                      return fields[19] == start and fields[0] != "Z"
+                  except FileNotFoundError:
+                      return False
+              for sig in (signal.SIGTERM, signal.SIGKILL):
+                  if not live(): break
+                  require(os.getpgid(pid) == pid)
+                  os.killpg(pid, sig)
+                  for _ in range(25):
+                      if not live(): break
+                      time.sleep(.2)
+              require(not live())
+          for service in ("tunnel", "gate"):
+              checked("process-" + service, lambda s=service: stop(s))
+          def remaining_processes():
+              matches = []
+              prefixes = tuple(os.fsencode(p) + b"/" for p in (state, root))
+              for proc in Path("/proc").glob("[0-9]*"):
+                  try:
+                      if proc.stat().st_uid != os.getuid(): continue
+                      args = (proc / "cmdline").read_bytes().split(b"\0")
+                      if any(a.startswith(prefixes) or any(b"="+prefix in a for prefix in prefixes) for a in args):
+                          matches.append(int(proc.name))
+                  except (FileNotFoundError, PermissionError, ProcessLookupError):
+                      continue
+              return matches
+          def children():
+              for sig in (signal.SIGTERM, signal.SIGKILL):
+                  for pid in remaining_processes():
+                      try: os.kill(pid, sig)
+                      except ProcessLookupError: pass
+                  if not remaining_processes(): return
+                  time.sleep(1)
+              require(not remaining_processes())
+          checked("background-processes", children)
+          label = "label=preview.run=" + project
+          builder = project + "-builder"
+          def remove_set(items, *args):
+              for item in items.split():
+                  docker(*args, item)
+          def containers():
+              remove_set(docker("ps", "-aq", "--filter", label), "rm", "-f", "-v")
+              require(not docker("ps", "-aq", "--filter", label))
+          def volumes():
+              remove_set(docker("volume", "ls", "-q", "--filter", label), "volume", "rm")
+              require(not docker("volume", "ls", "-q", "--filter", label))
+          def networks():
+              remove_set(docker("network", "ls", "-q", "--filter", label), "network", "rm")
+              require(not docker("network", "ls", "-q", "--filter", label))
+              bridge = "je" + hashlib.sha256(project.encode()).hexdigest()[:12]
+              require(not Path("/sys/class/net", bridge).exists())
+          def firewall():
+              if (state / "firewall-started").exists():
+                  subprocess.run(["python3","-I",str(state/"runtime.py"),"remove_firewall","none"],check=True)
+          def pg_image():
+              record = state / "pg-image"
+              if not record.exists(): return
+              tag = "postgres:18-alpine"
+              require(docker("image","inspect","--format","{{.Id}}",tag) == record.read_text())
+              docker("image","rm",tag)
+              require(not docker("image","ls","-q",tag))
+          def build_resources():
+              names = docker("buildx", "ls", "--format", "{{.Name}}").splitlines()
+              if builder in names:
+                  docker("buildx", "rm", "--force", builder)
+              require(builder not in docker("buildx", "ls", "--format", "{{.Name}}").splitlines())
+              engine = "buildx_buildkit_" + builder + "0"
+              require(not docker("ps", "-aq", "--filter", "name=^/" + engine + "$"))
+              require(engine+"_state" not in docker("volume", "ls", "-q").splitlines())
+              for target in ("web", "migrate"):
+                  tag = project + "-" + target + ":local"
+                  if docker("image", "ls", "-q", tag): docker("image", "rm", tag)
+                  require(not docker("image", "ls", "-q", tag))
+          for label_name, fn in (("containers",containers),("volumes",volumes),("networks",networks),
+                                 ("firewall",firewall),("pg-image",pg_image),("builder",build_resources)):
+              checked(label_name, fn)
+          def listeners():
+              for port in (5432,1515,1518,18443,18444):
+                  with socket.socket() as s:
+                      s.settimeout(1)
+                      require(s.connect_ex(("127.0.0.1",port)) != 0)
+          checked("listeners", listeners)
+          def erase(path):
+              if path.exists(): shutil.rmtree(path)
+              require(not path.exists())
+          for directory in (root, state):
+              checked("temporary-files", lambda d=directory: erase(d))
+          def terminal():
+              if not url: return
+              require(re.fullmatch(r"https://[a-z0-9-]+\.trycloudflare\.com", url))
+              host = urlsplit(url).hostname
+              def gone(path):
+                  conn = http.client.HTTPSConnection(host, timeout=5)
+                  try:
+                      conn.request("GET", path + "?closed=" + str(time.time_ns()), headers={"Cache-Control":"no-cache"})
+                      r = conn.getresponse()
+                      return (r.status in (404,410,502,503,530) and bool(r.getheader("CF-Ray"))
+                              and r.getheader("X-Elmo-Gate") != "demo")
+                  except socket.gaierror as e:
+                      if e.errno != socket.EAI_NONAME: return False
+                      # A general resolver outage is insufficient evidence.
+                      return bool(socket.getaddrinfo("api.github.com", 443))
+                  except (OSError, http.client.HTTPException):
+                      return False
+                  finally:
+                      conn.close()
+              until = time.monotonic() + 90
+              while time.monotonic() < until:
+                  if gone("/") and gone("/api/health"): return
+                  time.sleep(3)
+              raise RuntimeError("endpoint still reachable or teardown inconclusive")
+          checked("https-withdrawal", terminal)
+          if problems:
+              for label,code in problems:
+                  os.write(3,f"stage=cleanup_{label} db=none exit_code={code} class=CLEANUP_FAILED\n".encode())
+              raise SystemExit(problems[0][1])
+          PY
+          then
+            printf 'stage=cleanup db=none exit_code=0 class=OK\nCLEANUP=PASS\n'
+          else
+            rc=$?; printf 'stage=cleanup db=none exit_code=%d class=CLEANUP_FAILED\nCLEANUP=FAIL\n' "$rc"; exit "$rc"
+          fi
+  tunnel-check:
+    name: Isolated Cloudflare Quick Tunnel and HTTPS check
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.run_mode == 'tunnel-check'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    permissions: {}
+    steps:
+      - name: Verify the pinned Quick Tunnel from a loopback-only test origin
+        shell: bash
+        env:
+          CLOUDFLARED_VERSION: "2026.11.2"
+          CLOUDFLARED_SHA256: "56f13335143ec0e22772963290683a84a04114a35ec64cbc794a4d39ff9bb8cf"
+        run: |
+          set -euo pipefail
+          umask 077
+          python3 -I - <<'PY'
+          import hashlib, http.server, os, pathlib, re, secrets, shutil, signal
+          import socket, subprocess, tempfile, threading, time, urllib.error, urllib.request
+
+          class CheckFailure(Exception):
+              def __init__(self, category):
+                  self.category = category
+
+          root = pathlib.Path(tempfile.mkdtemp(prefix="jx-elmo-tunnel-check-", dir=os.environ["RUNNER_TEMP"]))
+          os.chmod(root, 0o700)
+          log_path = root / "cloudflared.log"
+          binary = root / "cloudflared"
+          home = root / "home"
+          home.mkdir(mode=0o700)
+          token = secrets.token_urlsafe(32)
+          body = b"JX-ELMO-TUNNEL-OK"
+          server = None
+          server_thread = None
+          process = None
+          log_handle = None
+          failure = None
+          cleanup_ok = True
+          process_state = "NOT_STARTED"
+          process_exit_code = "NA"
+          log_lines = 0
+
+          class Handler(http.server.BaseHTTPRequestHandler):
+              def log_message(self, *args):
+                  pass
+              def do_GET(self):
+                  if self.path == "/" + token:
+                      self.send_response(200)
+                      self.send_header("Content-Type", "text/plain")
+                      self.send_header("Cache-Control", "no-store")
+                      self.send_header("Content-Length", str(len(body)))
+                      self.end_headers()
+                      self.wfile.write(body)
+                  else:
+                      self.send_response(404)
+                      self.send_header("Content-Length", "0")
+                      self.end_headers()
+
+          def classify_log(text):
+              low = text.lower()
+              if "429" in low or "rate limit" in low or "failed to create quick tunnel" in low:
+                  return "QUICK_TUNNEL_API_REJECTED"
+              if "no such host" in low or "temporary failure in name resolution" in low or "lookup " in low:
+                  return "DNS_FAILURE"
+              if "tls handshake" in low or "x509:" in low or "certificate verify failed" in low:
+                  return "TLS_FAILURE"
+              if "i/o timeout" in low or "deadline exceeded" in low or "timed out" in low:
+                  return "EDGE_CONNECT_TIMEOUT"
+              if "connection refused" in low or "dial tcp" in low or "failed to connect" in low:
+                  return "EDGE_CONNECTION_FAILED"
+              return "URL_NOT_EMITTED"
+
+          def request(url):
+              req = urllib.request.Request(url, headers={"Cache-Control": "no-cache", "User-Agent": "JX-Elmo-Tunnel-Check/1"})
+              with urllib.request.urlopen(req, timeout=12) as response:
+                  data = response.read(256)
+                  if response.status != 200 or data != body:
+                      raise CheckFailure("HTTPS_ORIGIN_RESPONSE_INVALID")
+                  return response.status
+
+          try:
+              download = subprocess.run(
+                  ["curl", "-fsSL", "--retry", "3", "--max-time", "90",
+                   "https://github.com/cloudflare/cloudflared/releases/download/2026.11.2/cloudflared-linux-amd64",
+                   "-o", str(binary)],
+                  stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL, check=False
+              )
+              if download.returncode != 0:
+                  raise CheckFailure("CLOUDFLARED_DOWNLOAD_FAILED")
+              digest = hashlib.sha256(binary.read_bytes()).hexdigest()
+              if digest != os.environ["CLOUDFLARED_SHA256"]:
+                  raise CheckFailure("CLOUDFLARED_CHECKSUM_FAILED")
+              binary.chmod(0o700)
+
+              server = http.server.ThreadingHTTPServer(("127.0.0.1", 18443), Handler)
+              server.daemon_threads = True
+              server_thread = threading.Thread(target=server.serve_forever, daemon=True)
+              server_thread.start()
+              request("http://127.0.0.1:18443/" + token)
+
+              log_handle = log_path.open("xb")
+              os.chmod(log_path, 0o600)
+              env = os.environ.copy()
+              env["HOME"] = str(home)
+              process = subprocess.Popen(
+                  [str(binary), "tunnel", "--no-autoupdate",
+                   "--metrics", "127.0.0.1:18444",
+                   "--url", "http://127.0.0.1:18443", "--output", "json"],
+                  stdin=subprocess.DEVNULL, stdout=log_handle, stderr=subprocess.STDOUT,
+                  cwd=root, env=env, start_new_session=True
+              )
+
+              public_url = None
+              pattern = re.compile(r"https://[a-z0-9-]+\.trycloudflare\.com\b")
+              deadline = time.monotonic() + 90
+              while time.monotonic() < deadline:
+                  text = log_path.read_text(errors="replace")
+                  match = pattern.search(text)
+                  if match:
+                      public_url = match.group(0)
+                      break
+                  if process.poll() is not None:
+                      raise CheckFailure(classify_log(text) if text else "CLOUDFLARED_EXITED_EARLY")
+                  time.sleep(1)
+              if public_url is None:
+                  text = log_path.read_text(errors="replace")
+                  raise CheckFailure(classify_log(text))
+
+              endpoint = public_url + "/" + token
+              for attempt in range(18):
+                  try:
+                      request(endpoint)
+                      break
+                  except CheckFailure:
+                      raise
+                  except urllib.error.HTTPError as exc:
+                      if attempt == 17:
+                          raise CheckFailure("HTTPS_ORIGIN_HTTP_" + str(exc.code))
+                  except urllib.error.URLError as exc:
+                      reason = getattr(exc, "reason", None)
+                      if isinstance(reason, socket.gaierror):
+                          category = "PUBLIC_DNS_FAILURE"
+                      elif isinstance(reason, (TimeoutError, socket.timeout)):
+                          category = "HTTPS_EDGE_TIMEOUT"
+                      else:
+                          category = "HTTPS_ROUTE_FAILED"
+                      if attempt == 17:
+                          raise CheckFailure(category)
+                  except (TimeoutError, socket.timeout):
+                      if attempt == 17:
+                          raise CheckFailure("HTTPS_EDGE_TIMEOUT")
+                  time.sleep(2)
+
+              for _ in range(3):
+                  if process.poll() is not None:
+                      raise CheckFailure("CLOUDFLARED_EXITED_DURING_STABILITY_CHECK")
+                  request(endpoint)
+                  time.sleep(5)
+              if process.poll() is not None:
+                  raise CheckFailure("CLOUDFLARED_EXITED_DURING_STABILITY_CHECK")
+
+          except CheckFailure as exc:
+              failure = exc.category
+          except Exception as exc:
+              failure = "CHECK_HARNESS_" + type(exc).__name__.upper()
+          finally:
+              if process is not None:
+                  code = process.poll()
+                  if code is None:
+                      process_state = "RUNNING"
+                  else:
+                      process_state = "EXITED"
+                      process_exit_code = str(code)
+              if log_path.exists():
+                  try:
+                      log_lines = len(log_path.read_text(errors="replace").splitlines())
+                  except OSError:
+                      log_lines = -1
+              if process is not None and process.poll() is None:
+                  try:
+                      os.killpg(process.pid, signal.SIGTERM)
+                      process.wait(timeout=8)
+                  except subprocess.TimeoutExpired:
+                      try:
+                          os.killpg(process.pid, signal.SIGKILL)
+                      except ProcessLookupError:
+                          pass
+                      try:
+                          process.wait(timeout=5)
+                      except subprocess.TimeoutExpired:
+                          cleanup_ok = False
+                  except ProcessLookupError:
+                      pass
+              if process is not None and process.poll() is None:
+                  cleanup_ok = False
+              if log_handle is not None:
+                  log_handle.close()
+              if server is not None:
+                  try:
+                      server.shutdown()
+                      server.server_close()
+                  except Exception:
+                      cleanup_ok = False
+              if server_thread is not None:
+                  server_thread.join(timeout=5)
+                  if server_thread.is_alive():
+                      cleanup_ok = False
+              try:
+                  shutil.rmtree(root)
+                  if root.exists():
+                      cleanup_ok = False
+              except Exception:
+                  cleanup_ok = False
+
+          if failure:
+              print("TUNNEL_CHECK=FAIL")
+              print("TUNNEL_CLASS=" + failure)
+          else:
+              print("TUNNEL_CHECK=PASS")
+              print("CLOUDFLARED_VERSION=" + os.environ["CLOUDFLARED_VERSION"])
+              print("HTTPS_STATUS=200")
+              print("HTTPS_STABLE_SECONDS=15")
+              print("TUNNEL_PROCESS_ALIVE=YES")
+          print("CLOUDFLARED_STATE=" + process_state)
+          print("CLOUDFLARED_EXIT_CODE=" + process_exit_code)
+          print("CLOUDFLARED_LOG_LINES=" + str(log_lines))
+          print("TUNNEL_CLEANUP=" + ("PASS" if cleanup_ok else "FAIL"))
+          if failure or not cleanup_ok:
+              raise SystemExit(1)
+          PY
+));
               });
+              page.on('requestfailed', request => {
+                try {
+                  const u = new URL(request.url());
+                  if (u.origin !== origin) return;
+                  const failure = request.failure()?.errorText || '';
+                  const failureClass =
+                    /TIMED_OUT|TIMEOUT/i.test(failure) ? 'TIMEOUT' :
+                    /CONNECTION_REFUSED/i.test(failure) ? 'CONNECTION_REFUSED' :
+                    /NAME_NOT_RESOLVED|NAME_RESOLUTION/i.test(failure) ? 'DNS_FAILURE' :
+                    /ABORTED/i.test(failure) ? 'ABORTED' : 'OTHER';
+                  failedRequests.push({path:u.pathname,resourceType:request.resourceType(),failureClass});
+                  if (failedRequests.length > 20) failedRequests.shift();
+                } catch {}
+              });
+              page.on('pageerror', error => {
+                pageErrors.push(error && error.name ? error.name : 'Error');
+                if (pageErrors.length > 10) pageErrors.shift();
+              });
+              page.on('console', message => { if (message.type() === 'error') consoleErrorCount++; });
+              async function captureBrowserDiagnostic(label, response) {
+                let dom = {};
+                try {
+                  dom = await Promise.race([
+                    page.evaluate(() => {
+                      const body = document.body?.innerText || '';
+                      return {
+                        currentPath: location.pathname,
+                        readyState: document.readyState,
+                        bodyTextLength: body.length,
+                        loginFormPresent: !!document.querySelector('form input[type="email"], input[autocomplete="username"]'),
+                        signInTextPresent: /sign in|log in/i.test(body.slice(0,4000)),
+                        appMarkerPresent: body.includes('Demo') || body.includes('Dashboard')
+                      };
+                    }),
+                    new Promise(resolve => setTimeout(() => resolve({snapshotTimeout:true}), 2500))
+                  ]);
+                } catch (error) {
+                  dom = {snapshotErrorType:error && error.name ? error.name : 'Error'};
+                }
+                browserDiagnostic = {
+                  mode: learn ? 'local' : 'public_https',
+                  phase: label,
+                  navigationResponseStatus: response ? response.status() : null,
+                  navigationResponses: navigationResponses.slice(-20),
+                  failedRequests: failedRequests.slice(-20),
+                  pageErrors: pageErrors.slice(-10),
+                  consoleErrorCount,
+                  ...dom
+                };
+              }
               phase = 'login_page';
-              await page.goto(origin+'/auth/login');
+              let loginResponse = null;
+              try {
+                loginResponse = await page.goto(origin+'/auth/login',{waitUntil:'domcontentloaded',timeout:45000});
+              } catch (error) {
+                await captureBrowserDiagnostic('login_page', loginResponse);
+                throw error;
+              }
+              await captureBrowserDiagnostic('login_page', loginResponse);
               phase = 'login_redirect';
-              await page.waitForURL(u => u.origin === origin && u.pathname.startsWith('/app'));
+              try {
+                await page.waitForURL(u => u.origin === origin && u.pathname.startsWith('/app'),{timeout:15000});
+              } catch (error) {
+                await captureBrowserDiagnostic('login_redirect', loginResponse);
+                throw error;
+              }
               phase = 'session_check';
               const session = await page.evaluate(async () => (await fetch('/api/auth/get-session')).json());
               assert.equal(session?.user?.email, 'demo@elmohq.com');
