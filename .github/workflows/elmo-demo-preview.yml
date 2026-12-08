@@ -1258,6 +1258,26 @@ jobs:
                 if (new URL(req.url()).origin !== origin) return route.abort();
                 return proof ? route.continue({headers:{...req.headers(), 'x-preview-verify':proof}}) : route.continue();
               });
+              const page = await context.newPage();
+              page.setDefaultNavigationTimeout(45000);
+              page.on('response', response => {
+                const u = new URL(response.url());
+                if (u.origin === origin && response.request().isNavigationRequest()) {
+                  const location = response.headers()['location'];
+                  let redirectPath = null;
+                  if (location) { try { redirectPath = new URL(location, origin).pathname; } catch {} }
+                  navigationResponses.push({path:u.pathname,status:response.status(),resourceType:response.request().resourceType(),redirectPath});
+                  if (navigationResponses.length > 20) navigationResponses.shift();
+                }
+                if (u.origin === origin && u.pathname.startsWith('/_serverFn/')) {
+                  const method = response.request().method();
+                  const headers = response.headers();
+                  const gate = headers['x-elmo-gate'] || 'missing';
+                  serverFnResponses.push({method, status:response.status(), gate});
+                  if (response.ok() && method === 'GET' && /^\/_serverFn\/[\w-]+$/.test(u.pathname)) reads.add(u.pathname);
+                }
+                if (u.origin === origin && response.ok() && u.pathname.endsWith('.js')) scripts.add(u.pathname.replace(/%24/gi,'$'));
+              });
               page.on('requestfailed', request => {
                 try {
                   const u = new URL(request.url());
@@ -1308,26 +1328,6 @@ jobs:
                   ...dom
                 };
               }
-              const page = await context.newPage();
-              page.setDefaultNavigationTimeout(45000);
-              page.on('response', response => {
-                const u = new URL(response.url());
-                if (u.origin === origin && response.request().isNavigationRequest()) {
-                  const location = response.headers()['location'];
-                  let redirectPath = null;
-                  if (location) { try { redirectPath = new URL(location, origin).pathname; } catch {} }
-                  navigationResponses.push({path:u.pathname,status:response.status(),resourceType:response.request().resourceType(),redirectPath});
-                  if (navigationResponses.length > 20) navigationResponses.shift();
-                }
-                if (u.origin === origin && u.pathname.startsWith('/_serverFn/')) {
-                  const method = response.request().method();
-                  const headers = response.headers();
-                  const gate = headers['x-elmo-gate'] || 'missing';
-                  serverFnResponses.push({method, status:response.status(), gate});
-                  if (response.ok() && method === 'GET' && /^\/_serverFn\/[\w-]+$/.test(u.pathname)) reads.add(u.pathname);
-                }
-                if (u.origin === origin && response.ok() && u.pathname.endsWith('.js')) scripts.add(u.pathname.replace(/%24/gi,'$'));
-              });
               phase = 'login_page';
               let loginResponse = null;
               try {
@@ -1917,6 +1917,7 @@ jobs:
           print("browser_navigation_responses=" + ",".join(
               f"{r.get('path','?')}:{r.get('status','?')}:{r.get('resourceType','?')}:{r.get('redirectPath') or '-'}" for r in nav[:20]
           ))
+          requests = d.get("serverFnResponses", [])
           failed = d.get("failedRequests", [])
           print("browser_failed_requests=" + ",".join(
               f"{r.get('path','?')}:{r.get('resourceType','?')}:{r.get('failureClass','?')}" for r in failed[:20]
