@@ -2203,7 +2203,8 @@ jobs:
           if-no-files-found: ignore
           retention-days: 7
 
-${marker}
+  tunnel-check:
+    name: Isolated Cloudflare Quick Tunnel and HTTPS check
     if: github.event_name == 'workflow_dispatch' && github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.run_mode == 'tunnel-check'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
