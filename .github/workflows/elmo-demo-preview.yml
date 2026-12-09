@@ -1277,7 +1277,7 @@ jobs:
             ['10-query-fan-out', '/query-fan-out', 'Query Fan-Out'],
           ];
           const safePaths = new Set([
-            '/app', '/auth/login', '/api/auth/get-session', ...visualTargets.map(([, suffix]) => base + suffix),
+            '/app', '/auth/login', '/api/auth/get-session', base+'/prompts', ...visualTargets.map(([, suffix]) => base + suffix),
           ]);
           function safePath(value, reference = origin) {
             if (!value) return null;
@@ -1324,7 +1324,8 @@ jobs:
             format: 'JX-ELMO-VISUAL-PREVIEW-002', source: 'local synthetic demo',
             acceptanceScope: 'local synthetic evidence',
             lastSuccessfulPage: null, pages: [], runFailure: null,
-            publicLearn: {status:learn ? 'pending' : 'not-applicable', lastSuccessfulPage:null, failure:null},
+            publicLearn: {status:learn ? 'pending' : 'not-applicable', lastSuccessfulPage:null,
+              operations:[], http:[], failure:null},
           };
           function saveManifest() {
             const pages = visualManifest.pages;
@@ -1336,7 +1337,8 @@ jobs:
             const functionPassed = allPassed && (!learn || visualManifest.publicLearn.status === 'passed');
             const finished = visualManifest.runFailure !== null;
             visualManifest.VISUAL_CAPTURE_STATUS = allSaved ? 'PASS' : finished || pageFailed ? 'FAIL' : 'PENDING';
-            visualManifest.FUNCTION_TEST_STATUS = functionFailed ? 'FAIL' : functionPassed ? 'PASS' : finished ? 'NOT_COMPLETED' : 'PENDING';
+            visualManifest.FUNCTION_TEST_STATUS = functionFailed ? 'FAIL' : functionPassed ? 'PASS'
+              : !finished ? 'PENDING' : pages.some(page => page.status === 'passed') ? 'PARTIAL' : 'BLOCKED';
             visualManifest.OVERALL_ACCEPTANCE_STATUS = finished || pageFailed || functionFailed ? 'FAIL'
               : allSaved && functionPassed ? 'PASS' : 'PENDING';
             const filename = path.join(visualDir, 'visual-manifest.json');
@@ -1477,6 +1479,34 @@ jobs:
             const browser = await chromium.launch({args: ['--disable-background-networking']});
             let learningPage;
             let originalFailure;
+            let learningOperationNumber = 0;
+            const learning = visualManifest.publicLearn;
+            function recordLearnHttp(event) {
+              if (!learn) return;
+              if (learning.http.length >= 120) learning.http.shift();
+              learning.http.push({number:learningOperationNumber,...event});
+            }
+            async function traceLearn(operation, action, close = false) {
+              if (!learn) return action();
+              const number = ++learningOperationNumber;
+              const event = state => ({
+                number, operation, state, at:new Date().toISOString(), currentUrl:safeCurrentUrl(learningPage),
+              });
+              learning.operations.push(event('started'));
+              // Closing must still run when diagnostics storage is unavailable.
+              if (!close) saveManifest();
+              try {
+                const result = await action();
+                learning.operations.push(event('passed'));
+                if (!close) saveManifest();
+                return result;
+              } catch (error) {
+                learning.operations.push(event('failed'));
+                learning.failure ??= {operation,number,currentUrl:safeCurrentUrl(learningPage), ...safeFailure(error)};
+                try { saveManifest(); } catch { /* preserve the primary browser exception */ }
+                throw error;
+              }
+            }
             try {
               if (capture) {
                 await captureLocalVisuals(browser);
@@ -1485,7 +1515,7 @@ jobs:
                 visualManifest.publicLearn.status = 'running';
                 saveManifest();
               }
-              const context = await browser.newContext({serviceWorkers: 'block'});
+              const context = await traceLearn('new_context', () => browser.newContext({serviceWorkers: 'block'}));
               const reads = new Set();
               const scripts = new Set();
               const serverFnResponses = [];
@@ -1493,16 +1523,28 @@ jobs:
               const failedRequests = [];
               const pageErrors = [];
               let consoleErrorCount = 0;
-              await context.route('**/*', route => {
+              await traceLearn('route_policy', () => context.route('**/*', route => {
                 const req = route.request();
                 if (new URL(req.url()).origin !== origin) return route.abort();
                 return proof ? route.continue({headers:{...req.headers(), 'x-preview-verify':proof}}) : route.continue();
+              }));
+              const page = await traceLearn('new_page', async () => {
+                learningPage = await context.newPage();
+                return learningPage;
               });
-              const page = await context.newPage();
-              learningPage = page;
-              page.setDefaultNavigationTimeout(45000);
+              await traceLearn('navigation_timeout', () => page.setDefaultNavigationTimeout(45000));
               page.on('response', response => {
                 const u = new URL(response.url());
+                if (learn) {
+                  const req = response.request();
+                  if (req.isNavigationRequest() || u.pathname.startsWith('/_serverFn/')) {
+                    const method = req.method();
+                    recordLearnHttp({type:req.isNavigationRequest() ? 'navigation' : 'server-function',
+                      path:safePath(response.url()), status:response.status(),
+                      redirect:safePath(response.headers()['location'], response.url()),
+                      method:['GET','POST','HEAD','OPTIONS','PUT','PATCH','DELETE'].includes(method) ? method : 'OTHER'});
+                  }
+                }
                 if (u.origin === origin && response.request().isNavigationRequest()) {
                   const location = response.headers()['location'];
                   let redirectPath = null;
@@ -1530,6 +1572,7 @@ jobs:
                     /NAME_NOT_RESOLVED|NAME_RESOLUTION/i.test(failure) ? 'DNS_FAILURE' :
                     /ABORTED/i.test(failure) ? 'ABORTED' : 'OTHER';
                   failedRequests.push({path:u.pathname,resourceType:request.resourceType(),failureClass});
+                  recordLearnHttp({type:'request-failed', path:safePath(request.url()), category:failureClass});
                   if (failedRequests.length > 20) failedRequests.shift();
                 } catch {}
               });
@@ -1574,32 +1617,35 @@ jobs:
               phase = 'login_page';
               let loginResponse = null;
               try {
-                loginResponse = await page.goto(origin+'/auth/login',{waitUntil:'domcontentloaded',timeout:45000});
+                loginResponse = await traceLearn('login_page', () =>
+                  page.goto(origin+'/auth/login',{waitUntil:'domcontentloaded',timeout:45000}));
               } catch (error) {
-                await captureBrowserDiagnostic('login_page', loginResponse);
+                await traceLearn('login_page_diagnostic', () => captureBrowserDiagnostic('login_page', loginResponse));
                 throw error;
               }
-              await captureBrowserDiagnostic('login_page', loginResponse);
+              await traceLearn('login_page_diagnostic', () => captureBrowserDiagnostic('login_page', loginResponse));
               phase = 'login_redirect';
               try {
                 // The redirect may complete during page.goto(waitUntil: 'domcontentloaded').
                 // waitForURL can miss an already-completed navigation; poll current URL state instead.
-                await page.waitForFunction((expectedOrigin) => {
+                await traceLearn('login_redirect', () => page.waitForFunction((expectedOrigin) => {
                   const current = new URL(window.location.href);
                   return current.origin === expectedOrigin && current.pathname.startsWith('/app');
-                }, expectedOrigin, {timeout:15000});
+                }, expectedOrigin, {timeout:15000}));
               } catch (error) {
-                await captureBrowserDiagnostic('login_redirect', loginResponse);
+                await traceLearn('login_redirect_diagnostic', () => captureBrowserDiagnostic('login_redirect', loginResponse));
                 throw error;
               }
               phase = 'session_check';
-              const session = await page.evaluate(async () => (await fetch('/api/auth/get-session')).json());
-              assert.equal(session?.user?.email, 'demo@elmohq.com');
-              assert.equal(session.user.role, 'user');
+              await traceLearn('session_check', async () => {
+                const session = await page.evaluate(async () => (await fetch('/api/auth/get-session')).json());
+                assert.equal(session?.user?.email, 'demo@elmohq.com');
+                assert.equal(session.user.role, 'user');
+              });
               phase = 'brand_home';
-              await page.goto(origin+base);
+              await traceLearn('brand_home', () => page.goto(origin+base));
               phase = 'brand_demo_marker';
-              await page.getByText('Demo',{exact:true}).first().waitFor();
+              await traceLearn('brand_demo_marker', () => page.getByText('Demo',{exact:true}).first().waitFor());
               // Exercise client navigation as well as direct SSR entry to a seeded brand.
               const detail = 'prompts/00000000-0000-4000-8000-000000000001';
               for (const segment of learn ? ['visibility','responses','citations','prompts',detail,'share-of-voice','sentiment','opportunities','query-fan-out'] : ['prompts','responses',detail]) {
@@ -1608,24 +1654,25 @@ jobs:
                 const label = segment === detail ? 'prompt_detail' : segment;
                 phase = 'navigation_'+label;
                 const link = page.locator('a[href="'+target+'"]').first();
-                const visible = await link.isVisible();
+                const visible = await traceLearn('link_visible_'+label, () => link.isVisible());
                 if (learn) phase = (visible ? 'navigation_click_' : 'navigation_direct_')+label;
-                if (visible) await link.click(); else await page.goto(origin+target);
+                if (visible) await traceLearn(phase, () => link.click());
+                else await traceLearn(phase, () => page.goto(origin+target));
                 phase = 'url_'+label;
-                await page.waitForURL(u => u.origin === origin && u.pathname.replace(/\/$/,'') === destination);
+                await traceLearn(phase, () => page.waitForURL(u => u.origin === origin && u.pathname.replace(/\/$/,'') === destination));
                 phase = 'demo_marker_'+label;
-                await page.getByText('Demo',{exact:true}).first().waitFor();
+                await traceLearn(phase, () => page.getByText('Demo',{exact:true}).first().waitFor());
                 if (destination === base+'/visibility') {
                   phase = 'visibility_heading';
-                  await page.getByRole('heading',{name:'Visibility',exact:true}).first().waitFor();
+                  await traceLearn(phase, () => page.getByRole('heading',{name:'Visibility',exact:true}).first().waitFor());
                 }
                 if (segment === 'responses') {
                   phase = 'response_fixture';
                   try {
-                    await page.locator('pre').filter({hasText:/Several platforms offer AI visibility tracking/}).first().waitFor();
+                    await traceLearn(phase, () => page.locator('pre').filter({hasText:/Several platforms offer AI visibility tracking/}).first().waitFor());
                   } catch (error) {
                     try {
-                      const dom = await page.evaluate(() => {
+                      const dom = await traceLearn('response_fixture_diagnostic', () => page.evaluate(() => {
                         const body = document.body.innerText;
                         return {
                           responseHeading: Array.from(document.querySelectorAll('h1')).some(el => el.textContent?.trim() === 'Responses'),
@@ -1638,7 +1685,7 @@ jobs:
                           loadError: body.includes("Couldn't load responses right now. Reload the page to try again."),
                           fixturePresent: body.includes('Several platforms offer AI visibility tracking')
                         };
-                      });
+                      }));
                       responseDiagnostic = {
                         mode: learn ? 'local' : 'public_https',
                         ...dom,
@@ -1652,10 +1699,10 @@ jobs:
                 }
                 if (segment === detail) {
                   phase = 'prompt_detail_heading';
-                  await page.getByRole('heading',{level:1, exact:true, name:'What is the best AI monitoring tool for tracking brand visibility?'}).waitFor();
+                  await traceLearn(phase, () => page.getByRole('heading',{level:1, exact:true, name:'What is the best AI monitoring tool for tracking brand visibility?'}).waitFor());
                 }
                 phase = 'networkidle_'+label;
-                await page.waitForLoadState('networkidle');
+                await traceLearn(phase, () => page.waitForLoadState('networkidle'));
                 if (learn) visualManifest.publicLearn.lastSuccessfulPage = label;
               }
               if (learn) {
@@ -1670,18 +1717,25 @@ jobs:
               originalFailure = error;
               if (learn && visualManifest.publicLearn.status === 'running') {
                 visualManifest.publicLearn.status = 'failed';
-                visualManifest.publicLearn.failure = {operation:phase,
+                learning.failure ??= {operation:phase,
                   currentUrl:safeCurrentUrl(learningPage), ...safeFailure(error)};
               }
               throw error;
             } finally {
-              try { await browser.close(); } catch (error) { if (!originalFailure) throw error; }
+              try {
+                if (learn && learning.status !== 'pending') await traceLearn('browser_close', () => browser.close(), true);
+                else await browser.close();
+              } catch (error) {
+                if (learn && learning.status === 'passed') learning.status = 'failed';
+                if (!originalFailure) throw error;
+              }
             }
+            if (learn) saveManifest();
             if (!learn) fs.writeFileSync(dir+'/browser-pass','PASS');
           }
           main().catch(error => {
             if (capture) {
-              visualManifest.runFailure = {phase, ...safeFailure(error)};
+              visualManifest.runFailure = {phase:visualManifest.publicLearn.failure?.operation ?? phase, ...safeFailure(error)};
               try { saveManifest(); } catch { /* preserve the browser exit status */ }
             }
             const name = error && typeof error.name === 'string' && /^[A-Za-z]+$/.test(error.name) ? error.name : 'Error';
