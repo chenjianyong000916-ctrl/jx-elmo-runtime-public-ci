@@ -1236,7 +1236,8 @@ jobs:
           const assert = require('node:assert/strict');
           const fs = require('node:fs');
           const dir = process.env.STATE, learn = process.argv[2] === 'learn';
-          const origin = learn ? 'http://localhost:1518' : fs.readFileSync(dir+'/url','utf8');
+          const origin = learn ? 'http://localhost:1518' : fs.readFileSync(dir+'/url','utf8').trim();
+          const expectedOrigin = new URL(origin).origin;
           const proof = learn ? null : fs.readFileSync(dir+'/proof','utf8');
           const base = '/app/org/default/brand/default';
           let phase = 'browser_launch';
@@ -1301,17 +1302,19 @@ jobs:
                 let dom = {};
                 try {
                   dom = await Promise.race([
-                    page.evaluate(() => {
+                    page.evaluate((expectedOrigin) => {
                       const body = document.body?.innerText || '';
+                      const current = new URL(location.href);
                       return {
-                        currentPath: location.pathname,
+                        currentPath: current.pathname,
+                        currentOriginMatchesExpected: current.origin === expectedOrigin,
                         readyState: document.readyState,
                         bodyTextLength: body.length,
                         loginFormPresent: !!document.querySelector('form input[type="email"], input[autocomplete="username"]'),
                         signInTextPresent: /sign in|log in/i.test(body.slice(0,4000)),
                         appMarkerPresent: body.includes('Demo') || body.includes('Dashboard')
                       };
-                    }),
+                    }, expectedOrigin),
                     new Promise(resolve => setTimeout(() => resolve({snapshotTimeout:true}), 2500))
                   ]);
                 } catch (error) {
@@ -1339,7 +1342,12 @@ jobs:
               await captureBrowserDiagnostic('login_page', loginResponse);
               phase = 'login_redirect';
               try {
-                await page.waitForURL(u => u.origin === origin && u.pathname.startsWith('/app'),{timeout:15000});
+                // The redirect may complete during page.goto(waitUntil: 'domcontentloaded').
+                // waitForURL can miss an already-completed navigation; poll current URL state instead.
+                await page.waitForFunction((expectedOrigin) => {
+                  const current = new URL(window.location.href);
+                  return current.origin === expectedOrigin && current.pathname.startsWith('/app');
+                }, expectedOrigin, {timeout:15000});
               } catch (error) {
                 await captureBrowserDiagnostic('login_redirect', loginResponse);
                 throw error;
@@ -1907,7 +1915,7 @@ jobs:
           import json, sys
           with open(sys.argv[1], encoding="utf-8") as f:
               d = json.load(f)
-          for key in ("mode", "phase", "currentPath", "readyState", "bodyTextLength",
+          for key in ("mode", "phase", "currentPath", "currentOriginMatchesExpected", "readyState", "bodyTextLength",
                       "loginFormPresent", "signInTextPresent", "appMarkerPresent",
                       "navigationResponseStatus", "consoleErrorCount", "responseHeading",
                       "demoMarker", "preCount", "llmResponseLabel", "rawOutputLabel",
