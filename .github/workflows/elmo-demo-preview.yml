@@ -1206,6 +1206,7 @@ jobs:
           stage revoke elmo revoke
 
       - name: Record the synthetic visitor's read routes and browser assets before starting a tunnel
+        id: visual_learn
         if: success() && steps.local_web.outcome == 'success' && inputs.run_mode == 'preview'
         run: |
           source "$STATE/stage.sh" 2>/dev/null || {
@@ -1238,7 +1239,6 @@ jobs:
           const path = require('node:path');
           const dir = process.env.STATE, learn = process.argv[2] === 'learn';
           const visualDir = learn ? path.join(process.env.RUNNER_TEMP || dir, 'elmo-visual-preview') : null;
-          const visualPages = [];
           if (visualDir) fs.mkdirSync(visualDir, {recursive:true});
           const origin = learn ? 'http://localhost:1518' : fs.readFileSync(dir+'/url','utf8').trim();
           const expectedOrigin = new URL(origin).origin;
@@ -1247,9 +1247,206 @@ jobs:
           let phase = 'browser_launch';
           let responseDiagnostic = null;
           let browserDiagnostic = null;
+          const prompt = 'What is the best AI monitoring tool for tracking brand visibility?';
+          const visualTargets = [
+            ['01-brand-home', '', 'Overview'],
+            ['02-visibility', '/visibility', 'Visibility'],
+            ['03-responses', '/responses', 'Responses'],
+            ['04-citations', '/citations', 'Citations'],
+            ['05-prompts', '/settings/prompts', 'Prompts'],
+            ['06-prompt-detail', '/prompts/00000000-0000-4000-8000-000000000001', prompt],
+            ['07-share-of-voice', '/share-of-voice', 'Share of Voice'],
+            ['08-sentiment', '/sentiment', 'Sentiment'],
+            ['09-opportunities', '/opportunities', 'Opportunities'],
+            ['10-query-fan-out', '/query-fan-out', 'Query Fan-Out'],
+          ];
+          const safePaths = new Set([
+            '/app', '/auth/login', '/api/auth/get-session', ...visualTargets.map(([, suffix]) => base + suffix),
+          ]);
+          function safePath(value, reference = origin) {
+            if (!value) return null;
+            try {
+              const url = new URL(value, reference);
+              if (url.origin !== expectedOrigin) return '[other-origin]';
+              const pathname = url.pathname.replace(/\/$/, '') || '/';
+              if (safePaths.has(pathname)) return pathname;
+              return pathname.startsWith('/_serverFn/') ? '/_serverFn/[redacted]' : '/[redacted]';
+            } catch {
+              return '[invalid-url]';
+            }
+          }
+          function safeCurrentUrl(page) {
+            const pathname = page && safePath(page.url());
+            return pathname?.startsWith('/') ? expectedOrigin + pathname : pathname || null;
+          }
+          function safeFailure(error) {
+            const known = ['Error', 'TypeError', 'AssertionError', 'TimeoutError', 'TargetClosedError', 'RangeError'];
+            const errorType = known.includes(error?.name) ? error.name : 'Error';
+            const message = typeof error?.message === 'string' ? error.message.slice(0, 2048) : '';
+            const category =
+              /page crashed/i.test(message) ? 'PAGE_CRASHED' :
+              /(?:target|page|context|browser).{0,80}closed/i.test(message) ? 'TARGET_CLOSED' :
+              /net::ERR_/i.test(message) ? 'NAVIGATION_NETWORK_ERROR' :
+              errorType === 'TimeoutError' ? 'TIMEOUT' :
+              errorType === 'AssertionError' ? 'ASSERTION_FAILED' :
+              /EACCES|ENOSPC|EPERM|EIO/.test(message) ? 'FILE_IO' : 'UNCLASSIFIED';
+            const messages = {
+              PAGE_CRASHED: 'Browser page crashed.',
+              TARGET_CLOSED: 'Browser target closed during the operation.',
+              NAVIGATION_NETWORK_ERROR: 'Browser reported a navigation network error.',
+              TIMEOUT: 'The browser operation exceeded its timeout.',
+              ASSERTION_FAILED: 'A required capture condition was not met.',
+              FILE_IO: 'A restricted evidence write failed.',
+              UNCLASSIFIED: 'Browser operation failed. Raw details were withheld.',
+            };
+            const stack = typeof error?.stack === 'string' ? error.stack.slice(0, 4096) : '';
+            const location = stack.match(/(?:[/\\])preview-browser\.cjs:(\d{1,6}):(\d{1,6})\b/);
+            return { errorType, category, message: messages[category],
+              scriptLine: location ? Number(location[1]) : null, scriptColumn: location ? Number(location[2]) : null };
+          }
+          const visualManifest = {
+            format: 'JX-ELMO-VISUAL-PREVIEW-002', source: 'local synthetic demo',
+            lastSuccessfulPage: null, pages: [], runFailure: null,
+          };
+          function saveManifest() {
+            const filename = path.join(visualDir, 'visual-manifest.json');
+            fs.writeFileSync(filename + '.tmp', JSON.stringify(visualManifest, null, 2) + '\n', {mode:0o600});
+            fs.renameSync(filename + '.tmp', filename);
+          }
+          async function captureLocalVisuals(browser) {
+            const context = await browser.newContext({serviceWorkers:'block'});
+            let failure;
+            try {
+              await context.route('**/*', route => {
+                return new URL(route.request().url()).origin === expectedOrigin ? route.continue() : route.abort();
+              });
+              let page = await context.newPage();
+              page.setDefaultNavigationTimeout(45000);
+              phase = 'visual_login';
+              await page.goto(origin+'/auth/login', {waitUntil:'domcontentloaded', timeout:45000});
+              await page.waitForFunction((expected) => {
+                const current = new URL(window.location.href);
+                return current.origin === expected && current.pathname.startsWith('/app');
+              }, expectedOrigin, {timeout:15000});
+              const session = await page.evaluate(async () => (await fetch('/api/auth/get-session')).json());
+              assert.equal(session?.user?.email, 'demo@elmohq.com');
+              assert.equal(session.user.role, 'user');
+
+              for (const [id, suffix, title] of visualTargets) {
+                const target = base + suffix;
+                const record = { id, target, status:'running', screenshot:'not-attempted',
+                  currentUrl:null, operations:[], http:[], failure:null };
+                visualManifest.pages.push(record);
+                let operation = 'open_page';
+                let operationNumber = 0;
+                async function step(name, action) {
+                  operation = name;
+                  const number = ++operationNumber;
+                  const write = (state) => {
+                    record.currentUrl = safeCurrentUrl(page);
+                    record.operations.push({ number, operation:name, state, at:new Date().toISOString(), currentUrl:record.currentUrl });
+                    saveManifest();
+                  };
+                  write('started');
+                  const result = await action();
+                  write('passed');
+                  return result;
+                }
+                const append = (event) => {
+                  if (record.http.length === 24) record.http.shift();
+                  record.http.push(event);
+                };
+                const response = (res) => {
+                  const request = res.request();
+                  const pathname = safePath(res.url());
+                  if (request.isNavigationRequest() || pathname === '/_serverFn/[redacted]') {
+                    const redirect = res.headers()['location'];
+                    const method = request.method();
+                    append({ type:request.isNavigationRequest() ? 'navigation' : 'server-function',
+                      path:pathname, status:res.status(), redirect:safePath(redirect, res.url()),
+                      method:['GET','POST','HEAD','OPTIONS','PUT','PATCH','DELETE'].includes(method) ? method : 'OTHER' });
+                  }
+                };
+                const requestFailed = (request) => {
+                  const failure = request.failure()?.errorText || '';
+                  const category =
+                    /TIMED_OUT|TIMEOUT/i.test(failure) ? 'TIMEOUT' :
+                    /CONNECTION_REFUSED/i.test(failure) ? 'CONNECTION_REFUSED' :
+                    /NAME_NOT_RESOLVED|NAME_RESOLUTION/i.test(failure) ? 'DNS_FAILURE' :
+                    /ABORTED/i.test(failure) ? 'ABORTED' : 'OTHER';
+                  append({ type:'request-failed', path:safePath(request.url()), category });
+                };
+                let observed;
+                try {
+                  await step('open_page', async () => {
+                    if (page.isClosed() || ['PAGE_CRASHED','TARGET_CLOSED'].includes(visualManifest.pages.at(-2)?.failure?.category)) {
+                      page = await context.newPage();
+                      page.setDefaultNavigationTimeout(45000);
+                    }
+                    observed = page;
+                    observed.on('response', response);
+                    observed.on('requestfailed', requestFailed);
+                  });
+                  const link = page.locator('a[href="'+target+'"]').first();
+                  const visible = await step('link_visible', () => link.isVisible());
+                  if (visible) await step('click', () => link.click({timeout:30000}));
+                  else await step('navigate', () => page.goto(origin+target, {timeout:45000}));
+                  const expected = u => u.origin === expectedOrigin && u.pathname.replace(/\/$/, '') === target;
+                  await step('destination', () => page.waitForURL(expected, {timeout:30000}));
+                  await step('demo_marker', () => page.getByText('Demo',{exact:true}).first().waitFor({timeout:30000}));
+                  await step('page_identity', () => page.getByRole('main').getByRole('heading',{name:title,exact:true}).first()
+                    .waitFor({timeout:30000}));
+                  await step('loading_placeholders', () => page.getByRole('main')
+                    .locator('[data-slot="skeleton"]:visible, [aria-busy="true"]:visible').first().waitFor({state:'hidden',timeout:30000}));
+                  await step('screenshot', async () => {
+                    assert(expected(new URL(page.url())));
+                    const png = await page.screenshot({fullPage:true,animations:'disabled',timeout:20000});
+                    assert(expected(new URL(page.url())));
+                    assert(png.length >= 24 && png.subarray(0,8).toString('hex') === '89504e470d0a1a0a');
+                    assert(png.toString('ascii',12,16) === 'IHDR' && png.readUInt32BE(16) > 0 && png.readUInt32BE(20) > 0);
+                    const filename = path.join(visualDir,id+'.png');
+                    fs.writeFileSync(filename+'.tmp', png, {mode:0o600});
+                    fs.renameSync(filename+'.tmp', filename);
+                    record.file = id+'.png';
+                    record.screenshot = 'saved';
+                  });
+                  if (id === '03-responses') {
+                    await step('response_fixture', () => page.locator('pre').filter({hasText:/Several platforms offer AI visibility tracking/})
+                      .first().waitFor({timeout:30000}));
+                  }
+                  await step('network_idle', () => page.waitForLoadState('networkidle', {timeout:30000}));
+                  record.status = 'passed';
+                  visualManifest.lastSuccessfulPage = id;
+                } catch (error) {
+                  record.status = 'failed';
+                  if (operation === 'screenshot' && record.screenshot !== 'saved') record.screenshot = 'failed';
+                  record.failure = { operation, lastSuccessfulPage:visualManifest.lastSuccessfulPage, ...safeFailure(error) };
+                  record.currentUrl = safeCurrentUrl(page);
+                  const last = record.operations.at(-1);
+                  if (last?.state === 'started') {
+                    record.operations.push({ ...last, state:'failed', at:new Date().toISOString(), currentUrl:record.currentUrl });
+                  }
+                } finally {
+                  if (observed) {
+                    observed.off('response', response);
+                    observed.off('requestfailed', requestFailed);
+                  }
+                  saveManifest();
+                }
+              }
+              phase = 'visual_page_gate';
+              assert.equal(visualManifest.pages.filter(entry => entry.status === 'passed').length, visualTargets.length);
+            } catch (error) {
+              failure = error;
+              throw error;
+            } finally {
+              try { await context.close(); } catch (error) { if (!failure) throw error; }
+            }
+          }
           async function main() {
             const browser = await chromium.launch({args: ['--disable-background-networking']});
             try {
+              if (learn) await captureLocalVisuals(browser);
               const context = await browser.newContext({serviceWorkers: 'block'});
               const reads = new Set();
               const scripts = new Set();
@@ -1265,12 +1462,6 @@ jobs:
               });
               const page = await context.newPage();
               page.setDefaultNavigationTimeout(45000);
-              async function saveVisual(name) {
-                if (!learn) return;
-                const file = name + '.png';
-                await page.screenshot({path:path.join(visualDir,file),fullPage:true,animations:'disabled'});
-                visualPages.push({file,page:new URL(page.url()).pathname});
-              }
               page.on('response', response => {
                 const u = new URL(response.url());
                 if (u.origin === origin && response.request().isNavigationRequest()) {
@@ -1370,7 +1561,6 @@ jobs:
               await page.goto(origin+base);
               phase = 'brand_demo_marker';
               await page.getByText('Demo',{exact:true}).first().waitFor();
-              await saveVisual('01-brand-home');
               // Exercise client navigation as well as direct SSR entry to a seeded brand.
               const detail = 'prompts/00000000-0000-4000-8000-000000000001';
               for (const segment of learn ? ['visibility','responses','citations','prompts',detail,'share-of-voice','sentiment','opportunities','query-fan-out'] : ['prompts','responses',detail]) {
@@ -1421,27 +1611,9 @@ jobs:
                 }
                 phase = 'networkidle_'+label;
                 await page.waitForLoadState('networkidle');
-                if (learn) {
-                  const visualName = segment === detail ? '06-prompt-detail' : ({
-                    visibility:'02-visibility',
-                    responses:'03-responses',
-                    citations:'04-citations',
-                    prompts:'05-prompts',
-                    'share-of-voice':'07-share-of-voice',
-                    sentiment:'08-sentiment',
-                    opportunities:'09-opportunities',
-                    'query-fan-out':'10-query-fan-out'
-                  }[segment] || 'page');
-                  await saveVisual(visualName);
-                }
               }
               if (learn) {
                 assert(reads.size > 0 && scripts.size > 0);
-                fs.writeFileSync(path.join(visualDir,'visual-manifest.json'), JSON.stringify({
-                  format:'JX-ELMO-VISUAL-PREVIEW-001',
-                  source:'local synthetic demo',
-                  pages:visualPages
-                },null,2));
                 fs.writeFileSync(dir+'/reads', JSON.stringify([...reads]));
                 fs.writeFileSync(dir+'/scripts', JSON.stringify([...scripts]));
               }
@@ -1449,6 +1621,10 @@ jobs:
             if (!learn) fs.writeFileSync(dir+'/browser-pass','PASS');
           }
           main().catch(error => {
+            if (learn) {
+              visualManifest.runFailure = {phase, ...safeFailure(error)};
+              try { saveManifest(); } catch { /* preserve the browser exit status */ }
+            }
             const name = error && typeof error.name === 'string' && /^[A-Za-z]+$/.test(error.name) ? error.name : 'Error';
             if (browserDiagnostic || responseDiagnostic) {
               fs.writeFileSync(dir+'/browser-diagnostic.json', JSON.stringify({...browserDiagnostic,...responseDiagnostic}));
@@ -1462,6 +1638,26 @@ jobs:
           stage learn elmo learn
           # Remove the write-capable setup web service before obtaining the public hostname.
           runtime remove_local elmo
+
+      - name: Upload local Elmo visual preview screenshots
+        if: always() && inputs.run_mode == 'preview' && (steps.visual_learn.outcome == 'success' || steps.visual_learn.outcome == 'failure')
+        uses: actions/upload-artifact@v4
+        with:
+          name: elmo-visual-preview-${{ github.run_number }}-${{ github.run_attempt }}
+          path: |
+            ${{ runner.temp }}/elmo-visual-preview/01-brand-home.png
+            ${{ runner.temp }}/elmo-visual-preview/02-visibility.png
+            ${{ runner.temp }}/elmo-visual-preview/03-responses.png
+            ${{ runner.temp }}/elmo-visual-preview/04-citations.png
+            ${{ runner.temp }}/elmo-visual-preview/05-prompts.png
+            ${{ runner.temp }}/elmo-visual-preview/06-prompt-detail.png
+            ${{ runner.temp }}/elmo-visual-preview/07-share-of-voice.png
+            ${{ runner.temp }}/elmo-visual-preview/08-sentiment.png
+            ${{ runner.temp }}/elmo-visual-preview/09-opportunities.png
+            ${{ runner.temp }}/elmo-visual-preview/10-query-fan-out.png
+            ${{ runner.temp }}/elmo-visual-preview/visual-manifest.json
+          if-no-files-found: error
+          retention-days: 7
 
       - name: Start a closed gateway and obtain an unpublished HTTPS hostname
         if: success() && steps.local_web.outcome == 'success' && inputs.run_mode == 'preview'
@@ -2194,14 +2390,6 @@ jobs:
           else
             rc=$?; printf 'stage=cleanup db=none exit_code=%d class=CLEANUP_FAILED\nCLEANUP=FAIL\n' "$rc"; exit "$rc"
           fi
-      - name: Upload local Elmo visual preview screenshots
-        if: always()
-        uses: actions/upload-artifact@v4
-        with:
-          name: elmo-visual-preview-${{ github.run_number }}-${{ github.run_attempt }}
-          path: ${{ runner.temp }}/elmo-visual-preview/
-          if-no-files-found: ignore
-          retention-days: 7
 
   tunnel-check:
     name: Isolated Cloudflare Quick Tunnel and HTTPS check
