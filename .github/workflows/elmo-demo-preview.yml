@@ -1235,7 +1235,11 @@ jobs:
           const {chromium} = require('@playwright/test');
           const assert = require('node:assert/strict');
           const fs = require('node:fs');
+          const path = require('node:path');
           const dir = process.env.STATE, learn = process.argv[2] === 'learn';
+          const visualDir = learn ? path.join(process.env.RUNNER_TEMP || dir, 'elmo-visual-preview') : null;
+          const visualPages = [];
+          if (visualDir) fs.mkdirSync(visualDir, {recursive:true});
           const origin = learn ? 'http://localhost:1518' : fs.readFileSync(dir+'/url','utf8').trim();
           const expectedOrigin = new URL(origin).origin;
           const proof = learn ? null : fs.readFileSync(dir+'/proof','utf8');
@@ -1261,6 +1265,12 @@ jobs:
               });
               const page = await context.newPage();
               page.setDefaultNavigationTimeout(45000);
+              async function saveVisual(name) {
+                if (!learn) return;
+                const file = name + '.png';
+                await page.screenshot({path:path.join(visualDir,file),fullPage:true,animations:'disabled'});
+                visualPages.push({file,page:new URL(page.url()).pathname});
+              }
               page.on('response', response => {
                 const u = new URL(response.url());
                 if (u.origin === origin && response.request().isNavigationRequest()) {
@@ -1360,6 +1370,7 @@ jobs:
               await page.goto(origin+base);
               phase = 'brand_demo_marker';
               await page.getByText('Demo',{exact:true}).first().waitFor();
+              await saveVisual('01-brand-home');
               // Exercise client navigation as well as direct SSR entry to a seeded brand.
               const detail = 'prompts/00000000-0000-4000-8000-000000000001';
               for (const segment of learn ? ['visibility','responses','citations','prompts',detail,'share-of-voice','sentiment','opportunities','query-fan-out'] : ['prompts','responses',detail]) {
@@ -1410,9 +1421,27 @@ jobs:
                 }
                 phase = 'networkidle_'+label;
                 await page.waitForLoadState('networkidle');
+                if (learn) {
+                  const visualName = segment === detail ? '06-prompt-detail' : ({
+                    visibility:'02-visibility',
+                    responses:'03-responses',
+                    citations:'04-citations',
+                    prompts:'05-prompts',
+                    'share-of-voice':'07-share-of-voice',
+                    sentiment:'08-sentiment',
+                    opportunities:'09-opportunities',
+                    'query-fan-out':'10-query-fan-out'
+                  }[segment] || 'page');
+                  await saveVisual(visualName);
+                }
               }
               if (learn) {
                 assert(reads.size > 0 && scripts.size > 0);
+                fs.writeFileSync(path.join(visualDir,'visual-manifest.json'), JSON.stringify({
+                  format:'JX-ELMO-VISUAL-PREVIEW-001',
+                  source:'local synthetic demo',
+                  pages:visualPages
+                },null,2));
                 fs.writeFileSync(dir+'/reads', JSON.stringify([...reads]));
                 fs.writeFileSync(dir+'/scripts', JSON.stringify([...scripts]));
               }
@@ -2165,8 +2194,16 @@ jobs:
           else
             rc=$?; printf 'stage=cleanup db=none exit_code=%d class=CLEANUP_FAILED\nCLEANUP=FAIL\n' "$rc"; exit "$rc"
           fi
-  tunnel-check:
-    name: Isolated Cloudflare Quick Tunnel and HTTPS check
+      - name: Upload local Elmo visual preview screenshots
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: elmo-visual-preview-${{ github.run_number }}-${{ github.run_attempt }}
+          path: ${{ runner.temp }}/elmo-visual-preview/
+          if-no-files-found: ignore
+          retention-days: 7
+
+${marker}
     if: github.event_name == 'workflow_dispatch' && github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci' && github.ref == 'refs/heads/main' && github.ref_protected && inputs.run_mode == 'tunnel-check'
     runs-on: ubuntu-24.04
     timeout-minutes: 10
