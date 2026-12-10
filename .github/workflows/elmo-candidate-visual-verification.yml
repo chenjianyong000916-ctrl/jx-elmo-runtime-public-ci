@@ -42,7 +42,7 @@ jobs:
           [[ "$prefix" =~ ^jx-elmo-visual-[0-9]+-[0-9]+$ ]]
           root="$RUNNER_TEMP/$prefix"
           mkdir -m 700 "$root"
-          mkdir -m 700 "$root/state" "$root/evidence" "$root/source"
+          mkdir -m 700 "$root/state" "$root/private-state" "$root/evidence" "$root/artifact-staging" "$root/source"
           printf 'LAB_ROOT=%s\nLAB_PREFIX=%s\n' "$root" "$prefix" >> "$GITHUB_ENV"
           curl --proto '=https' --tlsv1.2 -fsS --max-time 90 \
             "https://raw.githubusercontent.com/chenjianyong000916-ctrl/jx-elmo-runtime-public-ci/$CANDIDATE_SHA/.github/workflows/elmo-demo-preview.yml" \
@@ -245,12 +245,13 @@ jobs:
           docker run --rm --name "$LAB_PREFIX-browser" --label "elmo.candidate=$LAB_PREFIX" \
             --network "container:$LAB_PREFIX-pg" --user "$(id -u):$(id -g)" \
             --cap-drop ALL --security-opt no-new-privileges:true --shm-size 512m \
-            --env HOME=/tmp --env STATE=/tmp --env RUNNER_TEMP=/evidence \
+            --env HOME=/tmp --env STATE=/private-state --env RUNNER_TEMP=/evidence \
             --mount "type=bind,source=$LAB_ROOT/state/preview-browser.cjs,target=/app/e2e/preview-browser.cjs,readonly" \
+            --mount "type=bind,source=$LAB_ROOT/private-state,target=/private-state" \
             --mount "type=bind,source=$evidence,target=/evidence" \
             --workdir /app/e2e "$LAB_PREFIX-tools" node preview-browser.cjs visual \
-            > "$LAB_ROOT/state/browser.log" 2>&1 || rc=$?
-          printf '%s\n' "$rc" > "$LAB_ROOT/state/browser.exit"
+            > "$LAB_ROOT/private-state/browser.log" 2>&1 || rc=$?
+          printf '%s\n' "$rc" > "$LAB_ROOT/private-state/browser.exit"
           printf 'CANDIDATE_BROWSER_EXIT=%s\n' "$rc"
           exit "$rc"
 
@@ -267,7 +268,7 @@ jobs:
           manifest_file = output / "visual-manifest.json"
           assert manifest_file.is_file() and not manifest_file.is_symlink()
           manifest = json.loads(manifest_file.read_text())
-          rc = int((lab / "state/browser.exit").read_text())
+          rc = int((lab / "private-state/browser.exit").read_text())
           fault = os.environ["SCENARIO"] == "fault-03"
           targets = {
               "01-brand-home": "",
@@ -355,11 +356,13 @@ jobs:
               "candidateBrowserBind": f"{stat.S_IMODE((state / 'preview-browser.cjs').stat().st_mode):04o}",
           }
           assert tuple(public_modes.values()) == ("0755", "0444", "0444")
-          private_paths = {"runDirectory": lab, "stateDirectory": state, "demoEnvironment": state / "demo.env",
-                           "browserLog": state / "browser.log", "fixtureLog": state / "fixture.log"}
+          private_state = lab / "private-state"
+          private_paths = {"runDirectory": lab, "stateDirectory": state,
+                           "privateDiagnosticDirectory": private_state, "demoEnvironment": state / "demo.env",
+                           "browserLog": private_state / "browser.log", "fixtureLog": state / "fixture.log"}
           private_modes = {name: f"{stat.S_IMODE(location.stat().st_mode):04o}"
                            for name, location in private_paths.items()}
-          assert tuple(private_modes.values()) == ("0700", "0700", "0600", "0600", "0600")
+          assert tuple(private_modes.values()) == ("0700", "0700", "0700", "0600", "0600", "0600")
           image_modes = [json.loads(line) for line in (state / "public-image-modes.jsonl").read_text().splitlines()]
           assert len(image_modes) == 2
           for row in image_modes:
@@ -402,24 +405,350 @@ jobs:
           print(f"CANDIDATE_ARTIFACT_VALIDATION=PASS image_count={len(hashes)} browser_exit={rc}")
           PY
 
+      - name: Collect and sanitize visual evidence for Artifact
+        id: collect_evidence
+        if: always() && env.LAB_PREFIX != ''
+        run: |
+          umask 077
+          python3 -I - <<'PY'
+          import hashlib, json, os, re, shutil, struct, zlib
+          from pathlib import Path
+          from urllib.parse import urlparse
+
+          root = Path(os.environ["LAB_ROOT"])
+          output = root / "evidence" / "elmo-visual-preview"
+          private = root / "private-state"
+          staging = root / "artifact-staging"
+          staging.mkdir(mode=0o700, parents=True, exist_ok=True)
+          os.chmod(staging, 0o700)
+          routes = {
+              "01-brand-home": "", "02-visibility": "/visibility", "03-responses": "/responses",
+              "04-citations": "/citations", "05-prompts": "/settings/prompts",
+              "06-prompt-detail": "/prompts/00000000-0000-4000-8000-000000000001",
+              "07-share-of-voice": "/share-of-voice", "08-sentiment": "/sentiment",
+              "09-opportunities": "/opportunities", "10-query-fan-out": "/query-fan-out",
+          }
+          ids = list(routes)
+          base = "/app/org/default/brand/default"
+          origin = "http://localhost:1518"
+          allowed_paths = {"/app", "/auth/login", "/api/auth/get-session", base + "/prompts"}
+          allowed_paths.update(base + suffix for suffix in routes.values())
+          summary_path = staging / "diagnostic-summary.json"
+          summary = {
+              "collectorStatus": "started",
+              "evidenceScope": "public upstream Elmo with synthetic fixtures",
+              "scenario": os.environ.get("SCENARIO", "unknown"),
+              "candidateSha": os.environ.get("CANDIDATE_SHA", "unknown"),
+              "runId": os.environ.get("GITHUB_RUN_ID", "unknown"),
+              "runAttempt": os.environ.get("GITHUB_RUN_ATTEMPT", "unknown"),
+              "expectedPngs": [name + ".png" for name in ids],
+          }
+
+          def write_summary():
+              summary_path.write_text(json.dumps(summary, indent=2) + "\n", encoding="utf-8")
+              os.chmod(summary_path, 0o600)
+
+          write_summary()
+
+          def safe_path(value):
+              if not isinstance(value, str):
+                  return None
+              if value in allowed_paths or value in ("/[redacted]", "/_serverFn/[redacted]"):
+                  return value
+              return "/[redacted]"
+
+          def safe_url(value):
+              if not isinstance(value, str):
+                  return None
+              try:
+                  parsed = urlparse(value)
+                  if parsed.scheme != "http" or parsed.netloc != "localhost:1518":
+                      return None
+                  path = parsed.path.rstrip("/") or "/"
+                  return origin + path if path in allowed_paths else None
+              except Exception:
+                  return None
+
+          operations_allowed = {
+              "open_page", "link_visible", "click", "navigate", "destination", "demo_marker",
+              "page_identity", "loading_placeholders", "screenshot", "response_fixture", "network_idle"
+          }
+          errors_allowed = {"Error", "TypeError", "AssertionError", "TimeoutError", "TargetClosedError", "RangeError"}
+          categories_allowed = {
+              "PAGE_CRASHED", "TARGET_CLOSED", "NAVIGATION_NETWORK_ERROR", "TIMEOUT",
+              "ASSERTION_FAILED", "FILE_IO", "UNCLASSIFIED"
+          }
+
+          def clean_failure(value):
+              if not isinstance(value, dict):
+                  return None
+              out = {}
+              val = value.get("operation")
+              if isinstance(val, str) and re.fullmatch(r"[a-z_]{1,48}", val):
+                  out["operation"] = val
+              val = value.get("lastSuccessfulPage")
+              if isinstance(val, str) and val in ids:
+                  out["lastSuccessfulPage"] = val
+              val = value.get("errorType")
+              if isinstance(val, str) and val in errors_allowed:
+                  out["errorType"] = val
+              val = value.get("category")
+              if isinstance(val, str) and val in categories_allowed:
+                  out["category"] = val
+              for key in ("scriptLine", "scriptColumn", "number"):
+                  val = value.get(key)
+                  if type(val) is int and 0 <= val <= 1000000:
+                      out[key] = val
+              val = safe_url(value.get("currentUrl"))
+              if val:
+                  out["currentUrl"] = val
+              return out or None
+
+          def clean_operation(event):
+              if not isinstance(event, dict):
+                  return None
+              number, operation, state = event.get("number"), event.get("operation"), event.get("state")
+              if type(number) is not int or number < 1 or not isinstance(operation, str) or operation not in operations_allowed:
+                  return None
+              if state not in ("started", "passed", "failed"):
+                  return None
+              out = {"number": number, "operation": operation, "state": state}
+              at = event.get("at")
+              if isinstance(at, str) and re.fullmatch(r"\d{4}-\d\d-\d\dT\d\d:\d\d:\d\d(?:\.\d+)?Z", at):
+                  out["at"] = at
+              current = safe_url(event.get("currentUrl"))
+              if current:
+                  out["currentUrl"] = current
+              return out
+
+          def clean_http(event):
+              if not isinstance(event, dict) or event.get("type") not in ("navigation", "server-function", "request-failed"):
+                  return None
+              out = {"type": event["type"], "path": safe_path(event.get("path"))}
+              status = event.get("status")
+              if type(status) is int and 0 <= status <= 599:
+                  out["status"] = status
+              method = event.get("method")
+              if method in ("GET", "POST", "HEAD", "OPTIONS", "PUT", "PATCH", "DELETE", "OTHER"):
+                  out["method"] = method
+              redirect = safe_path(event.get("redirect"))
+              if redirect:
+                  out["redirect"] = redirect
+              category = event.get("category")
+              if category in ("TIMEOUT", "CONNECTION_REFUSED", "DNS_FAILURE", "ABORTED", "OTHER"):
+                  out["category"] = category
+              return out
+
+          def clean_manifest(raw):
+              pages = []
+              raw_pages = raw.get("pages", []) if isinstance(raw, dict) else []
+              if isinstance(raw_pages, list):
+                  for page in raw_pages:
+                      if not isinstance(page, dict) or not isinstance(page.get("id"), str) or page["id"] not in routes:
+                          continue
+                      page_id = page["id"]
+                      item = {
+                          "id": page_id, "target": base + routes[page_id],
+                          "status": page.get("status") if page.get("status") in ("running", "passed", "failed") else "unknown",
+                          "screenshot": page.get("screenshot") if page.get("screenshot") in ("not-attempted", "saved", "failed") else "unknown",
+                          "operations": [], "http": [],
+                      }
+                      current = safe_url(page.get("currentUrl"))
+                      if current:
+                          item["currentUrl"] = current
+                      if page.get("file") == page_id + ".png":
+                          item["file"] = page_id + ".png"
+                      ops = page.get("operations", [])
+                      if isinstance(ops, list):
+                          item["operations"] = [v for v in (clean_operation(e) for e in ops) if v]
+                      http = page.get("http", [])
+                      if isinstance(http, list):
+                          item["http"] = [v for v in (clean_http(e) for e in http) if v]
+                      failure = clean_failure(page.get("failure"))
+                      if failure:
+                          item["failure"] = failure
+                      pages.append(item)
+              learn = raw.get("publicLearn", {}) if isinstance(raw, dict) and isinstance(raw.get("publicLearn"), dict) else {}
+              learn_status = learn.get("status")
+              if learn_status not in ("pending", "not-applicable", "running", "passed", "failed"):
+                  learn_status = "unknown"
+              learn_ops = learn.get("operations", [])
+              learn_http = learn.get("http", [])
+              safe_learn = {
+                  "status": learn_status,
+                  "lastSuccessfulPage": learn.get("lastSuccessfulPage") if learn.get("lastSuccessfulPage") in ids else None,
+                  "operations": [v for v in (clean_operation(e) for e in learn_ops) if v] if isinstance(learn_ops, list) else [],
+                  "http": [v for v in (clean_http(e) for e in learn_http) if v] if isinstance(learn_http, list) else [],
+              }
+              learn_failure = clean_failure(learn.get("failure"))
+              if learn_failure:
+                  safe_learn["failure"] = learn_failure
+              run_failure = raw.get("runFailure") if isinstance(raw, dict) else None
+              safe_run_failure = clean_failure(run_failure) or {}
+              phase = run_failure.get("phase") if isinstance(run_failure, dict) else None
+              if isinstance(phase, str) and re.fullmatch(r"[a-z_]{1,64}", phase):
+                  safe_run_failure["phase"] = phase
+              statuses = {}
+              for key in ("VISUAL_CAPTURE_STATUS", "FUNCTION_TEST_STATUS", "OVERALL_ACCEPTANCE_STATUS"):
+                  value = raw.get(key) if isinstance(raw, dict) else None
+                  statuses[key] = value if value in ("PASS", "FAIL", "PENDING", "PARTIAL", "BLOCKED") else "UNKNOWN"
+              last = raw.get("lastSuccessfulPage") if isinstance(raw, dict) else None
+              return {
+                  "format": raw.get("format") if isinstance(raw, dict) and raw.get("format") == "JX-ELMO-VISUAL-PREVIEW-002" else "unknown",
+                  "source": "local synthetic demo", "acceptanceScope": "local synthetic evidence",
+                  "lastSuccessfulPage": last if isinstance(last, str) and last in ids else None,
+                  "pages": pages, "runFailure": safe_run_failure or None, "publicLearn": safe_learn, **statuses,
+              }
+
+          def valid_png(path):
+              data = path.read_bytes()
+              if len(data) < 45 or len(data) > 50 * 1024 * 1024 or not data.startswith(b"\x89PNG\r\n\x1a\n"):
+                  raise ValueError("PNG signature or size")
+              pos, width, height, stride = 8, 0, 0, 0
+              chunks, header, ended = [], False, False
+              while pos < len(data):
+                  if pos + 12 > len(data):
+                      raise ValueError("truncated chunk")
+                  size, kind = struct.unpack_from(">I4s", data, pos)
+                  end = pos + 8 + size
+                  if size > 50 * 1024 * 1024 or end + 4 > len(data):
+                      raise ValueError("chunk length")
+                  value = data[pos + 8:end]
+                  if zlib.crc32(kind + value) & 0xffffffff != struct.unpack_from(">I", data, end)[0]:
+                      raise ValueError("chunk CRC")
+                  if not header:
+                      if kind != b"IHDR" or size != 13:
+                          raise ValueError("IHDR")
+                      width, height, depth, color, comp, filt, interlace = struct.unpack(">IIBBBBB", value)
+                      if not (0 < width <= 4096 and 0 < height <= 16384 and depth == 8 and color in (2, 6) and comp == filt == interlace == 0):
+                          raise ValueError("unsupported dimensions or encoding")
+                      stride = 1 + width * (3 if color == 2 else 4)
+                      if stride * height > 256 * 1024 * 1024:
+                          raise ValueError("decoded size")
+                      header = True
+                  elif kind == b"IHDR":
+                      raise ValueError("duplicate IHDR")
+                  if kind == b"IDAT":
+                      chunks.append(value)
+                  if kind == b"IEND":
+                      if size != 0 or end + 4 != len(data):
+                          raise ValueError("IEND")
+                      ended = True
+                      break
+                  pos = end + 4
+              if not header or not ended or not chunks:
+                  raise ValueError("incomplete PNG")
+              decoder = zlib.decompressobj()
+              decoded = decoder.decompress(b"".join(chunks), stride * height + 1)
+              if not decoder.eof or decoder.unused_data or decoder.unconsumed_tail or len(decoded) != stride * height:
+                  raise ValueError("incomplete pixel stream")
+              return hashlib.sha256(data).hexdigest()
+
+          try:
+              valid, invalid, missing = [], [], []
+              output_safe = output.is_dir() and not output.is_symlink()
+              for page_id in ids:
+                  image = output / (page_id + ".png")
+                  if not output_safe or (not image.exists() and not image.is_symlink()):
+                      missing.append(image.name)
+                      continue
+                  try:
+                      if image.is_symlink() or not image.is_file():
+                          raise ValueError("not regular")
+                      digest = valid_png(image)
+                      shutil.copyfile(image, staging / image.name)
+                      os.chmod(staging / image.name, 0o600)
+                      valid.append({"file": image.name, "sha256": digest, "sizeBytes": image.stat().st_size})
+                  except Exception:
+                      invalid.append(image.name)
+
+              manifest_file = output / "visual-manifest.json"
+              manifest_status, raw_manifest = "missing", {}
+              if output_safe and manifest_file.is_file() and not manifest_file.is_symlink() and manifest_file.stat().st_size <= 5 * 1024 * 1024:
+                  try:
+                      candidate = json.loads(manifest_file.read_text(encoding="utf-8"))
+                      if isinstance(candidate, dict):
+                          raw_manifest, manifest_status = candidate, "present"
+                      else:
+                          manifest_status = "invalid"
+                  except Exception:
+                      manifest_status = "invalid"
+              elif output_safe and (manifest_file.exists() or manifest_file.is_symlink()):
+                  manifest_status = "invalid"
+              safe = clean_manifest(raw_manifest)
+              (staging / "visual-manifest.json").write_text(json.dumps(safe, indent=2) + "\n", encoding="utf-8")
+              os.chmod(staging / "visual-manifest.json", 0o600)
+
+              browser_exit = None
+              exit_file = private / "browser.exit"
+              if exit_file.is_file() and not exit_file.is_symlink():
+                  try:
+                      value = int(exit_file.read_text(encoding="utf-8").strip())
+                      if -255 <= value <= 255:
+                          browser_exit = value
+                  except Exception:
+                      pass
+              browser_failure = None
+              failure_file = private / "browser-failure"
+              if failure_file.is_file() and not failure_file.is_symlink() and failure_file.stat().st_size <= 512:
+                  match = re.fullmatch(r"([a-z_]{1,64})\|([A-Za-z]{1,32})", failure_file.read_text(encoding="utf-8", errors="replace").strip())
+                  if match:
+                      browser_failure = {"phase": match.group(1), "errorType": match.group(2)}
+              failed_pages = []
+              for page in safe["pages"]:
+                  if page["status"] == "failed":
+                      failure = page.get("failure", {})
+                      failed_pages.append({
+                          "page": page["id"], "operation": failure.get("operation"),
+                          "category": failure.get("category"), "errorType": failure.get("errorType"),
+                          "lastSuccessfulPage": failure.get("lastSuccessfulPage"),
+                      })
+
+              receipt_status = "missing"
+              receipt_file = output / "verification-receipt.json"
+              if output_safe and receipt_file.is_file() and not receipt_file.is_symlink() and receipt_file.stat().st_size <= 1024 * 1024:
+                  try:
+                      receipt = json.loads(receipt_file.read_text(encoding="utf-8"))
+                      allowed = ("evidenceScope", "workflowRef", "workflowSha", "job", "candidate", "candidateBlob",
+                                 "candidateSha256", "publicSource", "run", "attempt", "scenario", "browserExit",
+                                 "imageSha256", "injection")
+                      if isinstance(receipt, dict):
+                          safe_receipt = {key: receipt[key] for key in allowed if key in receipt}
+                          (staging / "verification-receipt.json").write_text(json.dumps(safe_receipt, indent=2) + "\n", encoding="utf-8")
+                          os.chmod(staging / "verification-receipt.json", 0o600)
+                          receipt_status = "present"
+                      else:
+                          receipt_status = "invalid"
+                  except Exception:
+                      receipt_status = "invalid"
+
+              unexpected = []
+              if output_safe:
+                  unexpected = sorted(p.name[:100] for p in output.glob("*.png") if p.name not in {x + ".png" for x in ids})
+              actual = sorted([x["file"] for x in valid] + invalid)
+              summary.update({
+                  "collectorStatus": "PASS", "manifestStatus": manifest_status,
+                  "manifestPageCount": len(safe["pages"]), "lastSuccessfulPage": safe["lastSuccessfulPage"],
+                  "failedPages": failed_pages, "browserExit": browser_exit, "browserFailure": browser_failure,
+                  "actualPngs": actual, "validPngs": valid, "invalidPngs": invalid, "missingPngs": missing,
+                  "unexpectedPngCount": len(unexpected), "receiptStatus": receipt_status,
+                  "artifactFiles": sorted(p.name for p in staging.iterdir() if p.is_file()),
+              })
+              write_summary()
+              print("CANDIDATE_EVIDENCE_COLLECTION=PASS valid_pngs=" + str(len(valid)) + " manifest=" + manifest_status)
+          except Exception as error:
+              summary["collectorStatus"] = "FAIL"
+              summary["collectorErrorType"] = type(error).__name__ if type(error).__name__ in ("OSError", "ValueError", "TypeError", "KeyError", "RuntimeError") else "Error"
+              write_summary()
+              raise
+          PY
+
       - name: Upload only the public synthetic evidence
-        if: always() && steps.validate.outcome == 'success'
+        if: always() && env.LAB_PREFIX != ''
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
         with:
           name: elmo-candidate-visual-${{ inputs.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
-          path: |
-            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/01-brand-home.png
-            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/02-visibility.png
-            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/03-responses.png
-            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/04-citations.png
-            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/05-prompts.png
-            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/06-prompt-detail.png
-            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/07-share-of-voice.png
-            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/08-sentiment.png
-            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/09-opportunities.png
-            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/10-query-fan-out.png
-            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/visual-manifest.json
-            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/verification-receipt.json
+          path: ${{ env.LAB_ROOT }}/artifact-staging/*
           if-no-files-found: error
           retention-days: 3
 
@@ -435,13 +764,20 @@ jobs:
           assert prefix == f"jx-elmo-visual-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
           root = Path(os.environ["RUNNER_TEMP"]) / prefix
           state = root / "state"
+          private_state = root / "private-state"
           assert root == Path(os.environ["LAB_ROOT"])
-          assert not root.is_symlink() and not state.is_symlink()
-          files = ("demo.env", "build.log", "postgres-pull.log", "fixture.log", "browser.log")
+          assert not root.is_symlink() and not state.is_symlink() and not private_state.is_symlink()
+          files = ("demo.env", "build.log", "postgres-pull.log", "fixture.log")
           for name in files:
               filename = state / name
               filename.unlink(missing_ok=True)
               assert not filename.exists() and not filename.is_symlink()
+          for name in ("browser.log", "browser.exit", "browser-failure", "browser-diagnostic.json"):
+              filename = private_state / name
+              filename.unlink(missing_ok=True)
+              assert not filename.exists() and not filename.is_symlink()
+          assert not list(private_state.iterdir())
+          private_state.rmdir()
           PY
           then sensitive=PASS
           else sensitive=FAIL
