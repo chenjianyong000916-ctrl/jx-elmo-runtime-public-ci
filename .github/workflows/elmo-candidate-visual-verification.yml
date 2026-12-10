@@ -731,7 +731,7 @@ jobs:
                   "manifestPageCount": len(safe["pages"]), "lastSuccessfulPage": safe["lastSuccessfulPage"],
                   "failedPages": failed_pages, "browserExit": browser_exit, "browserFailure": browser_failure,
                   "actualPngs": actual, "validPngs": valid, "invalidPngs": invalid, "missingPngs": missing,
-                  "unexpectedPngs": unexpected, "receiptStatus": receipt_status,
+                  "unexpectedPngCount": len(unexpected), "receiptStatus": receipt_status,
                   "artifactFiles": sorted(p.name for p in staging.iterdir() if p.is_file()),
               })
               write_summary()
