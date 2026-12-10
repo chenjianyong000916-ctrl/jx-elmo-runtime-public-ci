@@ -1,0 +1,467 @@
+name: Elmo candidate visual verification
+
+on:
+  workflow_dispatch:
+    inputs:
+      scenario:
+        description: Verify normal capture or inject a real third-page file write failure
+        type: choice
+        required: true
+        default: normal
+        options:
+          - normal
+          - fault-03
+
+permissions: {}
+
+jobs:
+  visual:
+    if: github.event_name == 'workflow_dispatch' && github.repository == 'chenjianyong000916-ctrl/jx-elmo-runtime-public-ci' && github.ref == 'refs/heads/main' && github.ref_protected
+    runs-on: ubuntu-24.04
+    timeout-minutes: 50
+    defaults:
+      run:
+        shell: bash --noprofile --norc -euo pipefail {0}
+    env:
+      PUBLIC_ELMO_SHA: 1f6994348cb3a690b7441860d26f928bf781300c
+      CANDIDATE_SHA: 8868e8ba692bcf1a8df6714e62be1e2b82efb3fa
+      CANDIDATE_BLOB: 01d8674360bf2dae7cd1f0c450121d4e8553c958
+      CANDIDATE_SHA256: f0f367d3ee70d18d503e3c2455cccba94fa0c09b17b29bdc864eef3cbd944c34
+      SCENARIO: ${{ inputs.scenario }}
+
+    steps:
+      - name: Verify dispatch and fetch fixed public inputs
+        run: |
+          umask 077
+          test "$GITHUB_EVENT_NAME" = workflow_dispatch
+          test "$GITHUB_REF" = refs/heads/main
+          test "$GITHUB_REF_PROTECTED" = true
+          test "$GITHUB_REPOSITORY" = chenjianyong000916-ctrl/jx-elmo-runtime-public-ci
+          case "$SCENARIO" in normal|fault-03) ;; *) exit 64 ;; esac
+          prefix="jx-elmo-visual-$GITHUB_RUN_ID-$GITHUB_RUN_ATTEMPT"
+          [[ "$prefix" =~ ^jx-elmo-visual-[0-9]+-[0-9]+$ ]]
+          root="$RUNNER_TEMP/$prefix"
+          mkdir -m 700 "$root"
+          mkdir -m 700 "$root/state" "$root/evidence" "$root/source"
+          printf 'LAB_ROOT=%s\nLAB_PREFIX=%s\n' "$root" "$prefix" >> "$GITHUB_ENV"
+          curl --proto '=https' --tlsv1.2 -fsS --max-time 90 \
+            "https://raw.githubusercontent.com/chenjianyong000916-ctrl/jx-elmo-runtime-public-ci/$CANDIDATE_SHA/.github/workflows/elmo-demo-preview.yml" \
+            -o "$root/state/candidate.yml"
+          test "$(git hash-object --no-filters "$root/state/candidate.yml")" = "$CANDIDATE_BLOB"
+          printf '%s  %s\n' "$CANDIDATE_SHA256" "$root/state/candidate.yml" | sha256sum --check --status
+          python3 -I - "$root/state" <<'PY'
+          from pathlib import Path
+          import sys
+          state = Path(sys.argv[1])
+          data = (state / "candidate.yml").read_bytes()
+          begin = b"""          cat > "$WORK/e2e/preview-browser.cjs" <<'JS'\n"""
+          end = b"\n          JS\n"
+          assert data.count(begin) == 1
+          lines = data.split(begin, 1)[1].split(end, 1)[0].split(b"\n")
+          assert lines and all(not line or line.startswith(b" " * 10) for line in lines)
+          (state / "preview-browser.cjs").write_bytes(b"\n".join(line[10:] for line in lines) + b"\n")
+          PY
+          chmod 0444 "$root/state/preview-browser.cjs"
+          # Only this public checkout needs other-UID traversal inside the image.
+          chmod 0755 "$root/source"
+          (
+            umask 022
+            git init --quiet "$root/source"
+            git -C "$root/source" -c credential.helper= fetch --quiet --depth=1 https://github.com/elmohq/elmo.git "$PUBLIC_ELMO_SHA"
+            git -C "$root/source" checkout --quiet --detach FETCH_HEAD
+          )
+          test "$(git -C "$root/source" rev-parse HEAD)" = "$PUBLIC_ELMO_SHA"
+          test -z "$(git -C "$root/source" status --porcelain)"
+          test -f "$root/source/LICENSE.md"
+          test -f "$root/source/e2e/seed.ts"
+
+      - name: Build the public-only browser test image
+        run: |
+          umask 077
+          # This is the disposable public checkout. The upstream container context excludes e2e.
+          cat > "$LAB_ROOT/source/.dockerignore" <<'IGNORE'
+          .git
+          .github
+          **/node_modules
+          **/.env
+          **/.env.*
+          IGNORE
+          cat > "$LAB_ROOT/state/Dockerfile" <<'DOCKER'
+          FROM node:24.14.1-bookworm
+          WORKDIR /app
+          ENV CI=true PLAYWRIGHT_BROWSERS_PATH=/opt/elmo-chromium NODE_OPTIONS=--dns-result-order=ipv4first
+          RUN corepack enable && corepack prepare pnpm@12.18.0 --activate
+          COPY . .
+          RUN umask 022 && pnpm install --frozen-lockfile --filter e2e... --filter @workspace/web...
+          RUN umask 022 && pnpm -C e2e exec playwright install --with-deps chromium \
+              && chmod -R a+rX /opt/elmo-chromium
+          RUN --network=none umask 022 && DISABLE_TELEMETRY=1 ONBOARDING_LLM_TARGET=stub:stub SCRAPE_TARGETS=stub:stub \
+              pnpm --filter @workspace/web build && chmod -R a+rX /app/apps/web/.output
+          DOCKER
+          if ! docker build --label "elmo.candidate=$LAB_PREFIX" --file "$LAB_ROOT/state/Dockerfile" \
+            --tag "$LAB_PREFIX-tools" "$LAB_ROOT/source" > "$LAB_ROOT/state/build.log" 2>&1; then
+            printf 'CANDIDATE_PUBLIC_BUILD=FAIL\n'
+            exit 1
+          fi
+          for identity in 1000:1000 "$(id -u):$(id -g)"; do
+            [[ "$identity" =~ ^[1-9][0-9]*:[0-9]+$ ]]
+            docker run --rm --name "$LAB_PREFIX-probe" --label "elmo.candidate=$LAB_PREFIX" \
+              --network none --user "$identity" --cap-drop ALL --security-opt no-new-privileges:true \
+              --workdir /app/e2e "$LAB_PREFIX-tools" node -e '
+                const fs = require("node:fs");
+                const {chromium} = require("@playwright/test");
+                const read = fs.constants.R_OK, execute = fs.constants.X_OK;
+                const inputs = {
+                  publicRoot: ["/app", read | execute],
+                  fixtureDirectory: ["/app/e2e", read | execute],
+                  publicSeed: ["/app/e2e/seed.ts", read],
+                  migrateCli: ["/app/packages/lib/node_modules/.bin/drizzle-kit", read | execute],
+                  tsxCli: ["/app/e2e/node_modules/tsx/dist/cli.mjs", read],
+                  webEntry: ["/app/apps/web/.output/server/index.mjs", read],
+                  chromium: [chromium.executablePath(), read | execute],
+                };
+                const modes = {};
+                for (const [name, [filename, access]] of Object.entries(inputs)) {
+                  fs.accessSync(filename, access);
+                  modes[name] = (fs.statSync(filename).mode & 0o777).toString(8).padStart(4, "0");
+                }
+                console.log(JSON.stringify({uid:process.getuid(), gid:process.getgid(), modes}));
+              ' >> "$LAB_ROOT/state/public-image-modes.jsonl"
+          done
+          docker pull postgres:18-alpine > "$LAB_ROOT/state/postgres-pull.log" 2>&1
+          printf 'CANDIDATE_PUBLIC_BUILD=PASS\n'
+
+      - name: Start a read-only Demo on a networkless loopback
+        run: |
+          umask 077
+          pg="$LAB_PREFIX-pg"
+          web="$LAB_PREFIX-demo"
+          docker run -d --name "$pg" --label "elmo.candidate=$LAB_PREFIX" --network none \
+            --tmpfs /var/lib/postgresql:rw,nosuid,nodev \
+            --env POSTGRES_DB=elmo --env POSTGRES_PASSWORD=postgres \
+            postgres:18-alpine -c listen_addresses=127.0.0.1 >/dev/null
+          test "$(docker inspect -f '{{.HostConfig.NetworkMode}}' "$pg")" = none
+          test "$(docker inspect -f '{{len .HostConfig.PortBindings}}' "$pg")" = 0
+          for attempt in {1..45}; do
+            if docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres -d elmo >/dev/null 2>&1; then
+              break
+            fi
+            sleep 2
+          done
+          docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres -d elmo >/dev/null
+          cluster=$(docker exec "$pg" psql -XAt -U postgres -d elmo -c 'select system_identifier from pg_control_system()')
+          [[ "$cluster" =~ ^[0-9]+$ ]]
+          {
+            printf 'DATABASE_URL=postgres://postgres:postgres@127.0.0.1:5432/elmo\n'
+            printf 'APP_URL=http://localhost:1518\nVITE_APP_URL=http://localhost:1518\n'
+            printf 'DEPLOYMENT_MODE=demo\nREAD_ONLY=true\nHOST=127.0.0.1\nPORT=1518\n'
+            printf 'SCRAPE_TARGETS=stub:stub\nONBOARDING_LLM_TARGET=stub:stub\nTYPESAFE_API_KEY=stub\nDISABLE_TELEMETRY=1\n'
+            printf 'BETTER_AUTH_SECRET=%s\n' "$(openssl rand -hex 32)"
+            printf 'ELMO_ENCRYPTION_KEY=%s\n' "$(openssl rand -base64 32)"
+          } > "$LAB_ROOT/state/demo.env"
+          # Mount one synthetic fixture helper into the temporary tool container.
+          cat > "$LAB_ROOT/state/init-demo.ts" <<'TS'
+          import assert from 'node:assert/strict';
+          import pg from 'pg';
+          import { DEMO_CREDENTIALS } from './fixtures';
+          import { ensureDemoAccount } from './session';
+
+          const client = new pg.Client({connectionString: process.env.DATABASE_URL});
+          await client.connect();
+          try {
+            await client.query('BEGIN');
+            const {rows: [identity]} = await client.query(
+              "select current_database() as db, system_identifier::text as id from pg_control_system()");
+            assert.deepEqual(identity, {db:'elmo', id:process.env.ELMO_FIXTURE_CLUSTER});
+            const userId = await ensureDemoAccount(client, DEMO_CREDENTIALS);
+            const user = await client.query(
+              "update \"user\" set role='user', has_report_generator_access=false where id=$1", [userId]);
+            const membership = await client.query(
+              "update member set role='member' where user_id=$1 and organization_id='default'", [userId]);
+            assert.equal(user.rowCount, 1);
+            assert.equal(membership.rowCount, 1);
+            await client.query('COMMIT');
+          } finally {
+            await client.end();
+          }
+          TS
+          chmod 0444 "$LAB_ROOT/state/init-demo.ts"
+          if ! docker run --rm --name "$LAB_PREFIX-fixture" --label "elmo.candidate=$LAB_PREFIX" \
+            --network "container:$pg" --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges:true \
+            --env HOME=/tmp --env-file "$LAB_ROOT/state/demo.env" --env "ELMO_FIXTURE_CLUSTER=$cluster" \
+            --mount "type=bind,source=$LAB_ROOT/state/init-demo.ts,target=/app/e2e/init-demo.ts,readonly" \
+            "$LAB_PREFIX-tools" bash -euc '
+              test -r /app/e2e/init-demo.ts
+              cd /app/packages/lib
+              ./node_modules/.bin/drizzle-kit migrate
+              ./node_modules/.bin/drizzle-kit migrate
+              cd /app/e2e
+              node --input-type=module - <<'"'"'JS'"'"'
+          import assert from "node:assert/strict";
+          import pg from "pg";
+          const db = new pg.Client({connectionString:process.env.DATABASE_URL});
+          await db.connect();
+          try {
+            const {rows:[id]} = await db.query("SELECT current_database() AS db, system_identifier::text AS id FROM pg_control_system()");
+            assert.deepEqual(id,{db:"elmo",id:process.env.ELMO_FIXTURE_CLUSTER});
+            const {rows:[row]} = await db.query("SELECT count(*)::int AS count FROM public.brands");
+            assert.equal(row.count,0);
+          } finally { await db.end(); }
+          JS
+              node node_modules/tsx/dist/cli.mjs seed.ts
+              node node_modules/tsx/dist/cli.mjs init-demo.ts
+            ' > "$LAB_ROOT/state/fixture.log" 2>&1; then
+            printf 'CANDIDATE_PUBLIC_FIXTURE=FAIL\n'
+            exit 1
+          fi
+          docker run -d --name "$web" --label "elmo.candidate=$LAB_PREFIX" \
+            --network "container:$pg" --user 1000:1000 --cap-drop ALL --security-opt no-new-privileges:true \
+            --env-file "$LAB_ROOT/state/demo.env" --workdir /app/apps/web \
+            "$LAB_PREFIX-tools" node .output/server/index.mjs >/dev/null
+          test "$(docker inspect -f '{{len .HostConfig.PortBindings}}' "$web")" = 0
+          for attempt in {1..45}; do
+            if docker exec "$web" node -e 'fetch("http://127.0.0.1:1518/api/health").then(async r=>{if(!r.ok||(await r.json()).status!=="ok")process.exitCode=1}).catch(()=>process.exitCode=1)' >/dev/null 2>&1; then
+              printf 'CANDIDATE_PUBLIC_DEMO_HEALTH=PASS\n'
+              exit 0
+            fi
+            sleep 2
+          done
+          printf 'CANDIDATE_PUBLIC_DEMO_HEALTH=FAIL\n'
+          exit 1
+
+      - name: Run the unchanged candidate capture in real Chromium
+        id: browser
+        run: |
+          umask 077
+          test "$(id -u)" -ne 0
+          evidence="$LAB_ROOT/evidence"
+          output="$evidence/elmo-visual-preview"
+          mkdir -m 700 "$output"
+          if [[ "$SCENARIO" == fault-03 ]]; then
+            # A non-root Chromium runner will get EACCES on precisely the candidate's 03 temp write.
+            install -m 0444 /dev/null "$output/03-responses.png.tmp"
+          fi
+          rc=0
+          docker run --rm --name "$LAB_PREFIX-browser" --label "elmo.candidate=$LAB_PREFIX" \
+            --network "container:$LAB_PREFIX-pg" --user "$(id -u):$(id -g)" \
+            --cap-drop ALL --security-opt no-new-privileges:true --shm-size 512m \
+            --env HOME=/tmp --env STATE=/tmp --env RUNNER_TEMP=/evidence \
+            --mount "type=bind,source=$LAB_ROOT/state/preview-browser.cjs,target=/app/e2e/preview-browser.cjs,readonly" \
+            --mount "type=bind,source=$evidence,target=/evidence" \
+            --workdir /app/e2e "$LAB_PREFIX-tools" node preview-browser.cjs visual \
+            > "$LAB_ROOT/state/browser.log" 2>&1 || rc=$?
+          printf '%s\n' "$rc" > "$LAB_ROOT/state/browser.exit"
+          printf 'CANDIDATE_BROWSER_EXIT=%s\n' "$rc"
+          exit "$rc"
+
+      - name: Validate route identities, diagnostic outcomes and PNGs
+        id: validate
+        if: always() && (steps.browser.outcome == 'success' || steps.browser.outcome == 'failure')
+        run: |
+          python3 -I - <<'PY'
+          import hashlib, json, os, re, stat, struct, zlib
+          from pathlib import Path
+
+          lab = Path(os.environ["LAB_ROOT"])
+          output = lab / "evidence/elmo-visual-preview"
+          manifest_file = output / "visual-manifest.json"
+          assert manifest_file.is_file() and not manifest_file.is_symlink()
+          manifest = json.loads(manifest_file.read_text())
+          rc = int((lab / "state/browser.exit").read_text())
+          fault = os.environ["SCENARIO"] == "fault-03"
+          targets = {
+              "01-brand-home": "",
+              "02-visibility": "/visibility",
+              "03-responses": "/responses",
+              "04-citations": "/citations",
+              "05-prompts": "/settings/prompts",
+              "06-prompt-detail": "/prompts/00000000-0000-4000-8000-000000000001",
+              "07-share-of-voice": "/share-of-voice",
+              "08-sentiment": "/sentiment",
+              "09-opportunities": "/opportunities",
+              "10-query-fan-out": "/query-fan-out",
+          }
+          base = "/app/org/default/brand/default"
+          pages = manifest["pages"]
+          assert manifest["format"] == "JX-ELMO-VISUAL-PREVIEW-002"
+          assert [page["id"] for page in pages] == list(targets)
+          assert len({page["currentUrl"] for page in pages}) == 10
+          assert manifest["publicLearn"]["status"] == "not-applicable"
+          assert manifest["lastSuccessfulPage"] == "10-query-fan-out"
+          expected_images = set(targets) - ({"03-responses"} if fault else set())
+          assert {image.stem for image in output.glob("*.png")} == expected_images
+
+          def inspect_png(filename):
+              raw = filename.read_bytes()
+              assert raw.startswith(b"\x89PNG\r\n\x1a\n")
+              offset = 8
+              pixels = []
+              height = stride = 0
+              while offset < len(raw):
+                  size, kind = struct.unpack_from(">I4s", raw, offset)
+                  end = offset + 8 + size
+                  value = raw[offset + 8:end]
+                  assert end + 4 <= len(raw)
+                  assert zlib.crc32(kind + value) == struct.unpack_from(">I", raw, end)[0]
+                  offset = end + 4
+                  if kind == b"IHDR":
+                      width, height, depth, color, compression, filtering, interlace = struct.unpack(">IIBBBBB", value)
+                      assert 0 < width <= 4096 and 0 < height <= 16384
+                      assert depth == 8 and color in (2, 6) and compression == filtering == interlace == 0
+                      stride = 1 + width * (3 if color == 2 else 4)
+                  if kind == b"IDAT":
+                      pixels.append(value)
+                  if kind == b"IEND":
+                      assert offset == len(raw) and not size and pixels and stride and height
+                      decoder = zlib.decompressobj()
+                      decoded = decoder.decompress(b"".join(pixels), height * stride + 1)
+                      assert decoder.eof and len(decoded) == height * stride
+                      return hashlib.sha256(raw).hexdigest()
+              raise AssertionError("PNG end is missing")
+
+          hashes = {}
+          for page in pages:
+              page_id = page["id"]
+              target = base + targets[page_id]
+              assert page["target"] == target and page["currentUrl"] == "http://localhost:1518" + target
+              operations = page["operations"]
+              assert all(event["number"] > 0 for event in operations)
+              assert any(event["operation"] == "page_identity" and event["state"] == "passed" for event in operations)
+              if page_id in expected_images:
+                  assert page["status"] == "passed" and page["screenshot"] == "saved"
+                  filename = page_id + ".png"
+                  assert page["file"] == filename
+                  image = output / filename
+                  assert image.is_file() and not image.is_symlink()
+                  hashes[filename] = inspect_png(image)
+              else:
+                  assert page["status"] == "failed" and page["screenshot"] == "failed"
+                  failure = page["failure"]
+                  assert (failure["operation"], failure["category"], failure["lastSuccessfulPage"]) == (
+                      "screenshot", "FILE_IO", "02-visibility")
+                  screenshot = [event for event in operations if event["operation"] == "screenshot"]
+                  assert [event["state"] for event in screenshot] == ["started", "failed"]
+          assert len(set(hashes.values())) == len(hashes)
+          observed = tuple(manifest[key] for key in (
+              "VISUAL_CAPTURE_STATUS", "FUNCTION_TEST_STATUS", "OVERALL_ACCEPTANCE_STATUS"))
+          if fault:
+              assert rc == 1 and observed == ("FAIL", "PARTIAL", "FAIL")
+          else:
+              assert rc == 0 and observed == ("PASS", "PASS", "PASS")
+          state = lab / "state"
+          public_modes = {
+              "publicCheckout": f"{stat.S_IMODE((lab / 'source').stat().st_mode):04o}",
+              "fixtureBind": f"{stat.S_IMODE((state / 'init-demo.ts').stat().st_mode):04o}",
+              "candidateBrowserBind": f"{stat.S_IMODE((state / 'preview-browser.cjs').stat().st_mode):04o}",
+          }
+          assert tuple(public_modes.values()) == ("0755", "0444", "0444")
+          private_paths = {"runDirectory": lab, "stateDirectory": state, "demoEnvironment": state / "demo.env",
+                           "browserLog": state / "browser.log", "fixtureLog": state / "fixture.log"}
+          private_modes = {name: f"{stat.S_IMODE(location.stat().st_mode):04o}"
+                           for name, location in private_paths.items()}
+          assert tuple(private_modes.values()) == ("0700", "0700", "0600", "0600", "0600")
+          image_modes = [json.loads(line) for line in (state / "public-image-modes.jsonl").read_text().splitlines()]
+          assert len(image_modes) == 2
+          for row in image_modes:
+              assert set(row) == {"uid", "gid", "modes"} and type(row["uid"]) is int and row["uid"] > 0
+              assert set(row["modes"]) == {"publicRoot", "fixtureDirectory", "publicSeed", "migrateCli",
+                                          "tsxCli", "webEntry", "chromium"}
+              assert all(re.fullmatch(r"0[0-7]{3}", value) for value in row["modes"].values())
+          expected_ref = (os.environ["GITHUB_REPOSITORY"] +
+                          "/.github/workflows/elmo-candidate-visual-verification.yml@refs/heads/main")
+          assert os.environ["GITHUB_WORKFLOW_REF"] == expected_ref
+          assert re.fullmatch(r"[0-9a-f]{40}", os.environ["GITHUB_WORKFLOW_SHA"])
+          assert os.environ["GITHUB_JOB"] == "visual"
+          injection = None
+          if fault:
+              blocker = output / "03-responses.png.tmp"
+              assert blocker.is_file() and not blocker.is_symlink()
+              assert stat.S_IMODE(blocker.stat().st_mode) == 0o444 and blocker.stat().st_size == 0
+              injection = {"page": "03-responses", "operation": "screenshot", "file": blocker.name,
+                           "mode": "0444", "mechanism": "native non-root file write denied"}
+          receipt = {
+              "evidenceScope": "public upstream Elmo with synthetic fixtures",
+              "workflowRef": os.environ["GITHUB_WORKFLOW_REF"],
+              "workflowSha": os.environ["GITHUB_WORKFLOW_SHA"],
+              "job": os.environ["GITHUB_JOB"],
+              "candidate": os.environ["CANDIDATE_SHA"],
+              "candidateBlob": os.environ["CANDIDATE_BLOB"],
+              "candidateSha256": os.environ["CANDIDATE_SHA256"],
+              "publicInputModes": public_modes,
+              "privateInputModes": private_modes,
+              "imageAccessModes": image_modes,
+              "injection": injection,
+              "publicSource": os.environ["PUBLIC_ELMO_SHA"],
+              "run": os.environ["GITHUB_RUN_ID"],
+              "attempt": os.environ["GITHUB_RUN_ATTEMPT"],
+              "scenario": os.environ["SCENARIO"],
+              "browserExit": rc,
+              "imageSha256": hashes,
+          }
+          (output / "verification-receipt.json").write_text(json.dumps(receipt, indent=2) + "\n")
+          print(f"CANDIDATE_ARTIFACT_VALIDATION=PASS image_count={len(hashes)} browser_exit={rc}")
+          PY
+
+      - name: Upload only the public synthetic evidence
+        if: always() && steps.validate.outcome == 'success'
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02
+        with:
+          name: elmo-candidate-visual-${{ inputs.scenario }}-${{ github.run_id }}-${{ github.run_attempt }}
+          path: |
+            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/01-brand-home.png
+            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/02-visibility.png
+            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/03-responses.png
+            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/04-citations.png
+            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/05-prompts.png
+            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/06-prompt-detail.png
+            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/07-share-of-voice.png
+            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/08-sentiment.png
+            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/09-opportunities.png
+            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/10-query-fan-out.png
+            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/visual-manifest.json
+            ${{ env.LAB_ROOT }}/evidence/elmo-visual-preview/verification-receipt.json
+          if-no-files-found: error
+          retention-days: 3
+
+      - name: Verify cleanup of labeled containers, tool image and fixed sensitive files
+        if: always() && env.LAB_PREFIX != ''
+        run: |
+          [[ "$LAB_PREFIX" =~ ^jx-elmo-visual-[0-9]+-[0-9]+$ ]]
+          if python3 -I - <<'PY'
+          import os
+          from pathlib import Path
+
+          prefix = os.environ["LAB_PREFIX"]
+          assert prefix == f"jx-elmo-visual-{os.environ['GITHUB_RUN_ID']}-{os.environ['GITHUB_RUN_ATTEMPT']}"
+          root = Path(os.environ["RUNNER_TEMP"]) / prefix
+          state = root / "state"
+          assert root == Path(os.environ["LAB_ROOT"])
+          assert not root.is_symlink() and not state.is_symlink()
+          files = ("demo.env", "build.log", "postgres-pull.log", "fixture.log", "browser.log")
+          for name in files:
+              filename = state / name
+              filename.unlink(missing_ok=True)
+              assert not filename.exists() and not filename.is_symlink()
+          PY
+          then sensitive=PASS
+          else sensitive=FAIL
+          fi
+          containers=PASS
+          image=PASS
+          for suffix in probe browser fixture demo pg; do
+            name="$LAB_PREFIX-$suffix"
+            if label=$(docker inspect -f '{{index .Config.Labels "elmo.candidate"}}' "$name" 2>/dev/null); then
+              if [[ "$label" != "$LAB_PREFIX" ]] || ! docker rm -fv "$name" >/dev/null; then containers=FAIL; fi
+            fi
+          done
+          if ! remaining=$(docker ps -aq --filter "label=elmo.candidate=$LAB_PREFIX") || [[ -n "$remaining" ]]; then
+            containers=FAIL
+          fi
+          if label=$(docker image inspect -f '{{index .Config.Labels "elmo.candidate"}}' "$LAB_PREFIX-tools" 2>/dev/null); then
+            if [[ "$label" != "$LAB_PREFIX" ]] || ! docker image rm "$LAB_PREFIX-tools" >/dev/null; then image=FAIL; fi
+          fi
+          if ! remaining=$(docker image ls -q --filter "label=elmo.candidate=$LAB_PREFIX") || [[ -n "$remaining" ]]; then
+            image=FAIL
+          fi
+          printf 'CANDIDATE_CLEANUP containers=%s tool_image=%s sensitive_files=%s\n' "$containers" "$image" "$sensitive"
+          test "$containers/$image/$sensitive" = PASS/PASS/PASS
