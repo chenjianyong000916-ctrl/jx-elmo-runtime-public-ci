@@ -42,6 +42,7 @@ jobs:
 
     steps:
       - name: Require a separately dispatched protected-main preview
+        id: visual_preflight
         env:
           REQUESTED_MODE: ${{ inputs.run_mode }}
           RUNNER_DEBUG_FLAG: ${{ runner.debug }}
@@ -309,6 +310,10 @@ jobs:
                 (printf '%d\n' "$rc" 2>/dev/null > "$STATE/$name.exit") || :
                 ;;
             esac
+            if (( rc != 0 )); then
+              # Only the stage receipt, never the child output. Best effort so the original status wins.
+              (printf '%s|%s|%d|%s\n' "$name" "$db" "$rc" "$class" >> "$STATE/visual-stage-failures") 2>/dev/null || :
+            fi
             (printf 'stage=%s db=%s exit_code=%d class=%s\n' "$name" "$db" "$rc" "$class") || :
             return "$rc"
           }
@@ -987,6 +992,7 @@ jobs:
           runtime isolation none
 
       - name: Migrate each fresh database twice before starting Web
+        id: visual_migrations
         env:
           REQUESTED_MODE: ${{ inputs.run_mode }}
           VISUAL_CAPTURE: ${{ inputs.visual_capture }}
@@ -1060,6 +1066,7 @@ jobs:
           runtime inventory none
 
       - name: Seed all three synthetic databases and run local setup plus the exact 17 Demo cases
+        id: visual_demo_checks
         if: success() && steps.local_web.outcome == 'success' && (inputs.run_mode == 'preview' || (inputs.run_mode == 'web-start' && inputs.visual_capture == true))
         run: |
           source "$STATE/stage.sh" 2>/dev/null || {
@@ -1117,7 +1124,7 @@ jobs:
           import pg from 'pg';
           import assert from 'node:assert/strict';
           import { randomUUID, createHash } from 'node:crypto';
-          import { readFileSync } from 'node:fs';
+          import { readFileSync, writeFileSync } from 'node:fs';
           const database = process.argv[2];
           const cluster = readFileSync(process.env.STATE + '/seed-cluster','utf8');
           const db = new pg.Client({host:'localhost',port:5432,user:'postgres',password:'postgres',database});
@@ -1154,6 +1161,17 @@ jobs:
             await db.query('ROLLBACK');
             const {rows: residue} = await db.query('SELECT id FROM public.reports WHERE id=$1::uuid OR request_key=$2', [id,key]);
             assert.deepEqual(residue, []);
+            if (database === 'elmo') {
+              // The frozen seed records brand mentions but never runs the sentiment judge.
+              const {rows:[fixture]} = await db.query(`SELECT
+                count(*) FILTER (WHERE m.brand_mentioned)::int AS mentions,
+                count(*) FILTER (WHERE m.brand_mentioned AND m.assessments->'brand'->>'sentiment'
+                  IN ('positive','neutral','negative','mixed'))::int AS assessed
+                FROM public.run_mentions m JOIN public.prompt_runs r ON r.id=m.run_id
+                WHERE r.brand_id='default'`);
+              assert(fixture.mentions > 0 && fixture.assessed === 0);
+              writeFileSync(process.env.STATE + '/visual-sentiment-fixture', 'mentions-without-assessments\n', {mode:0o600});
+            }
           } finally {
             // Disconnect also rolls back an open transaction if a query or assertion failed.
             await db.end();
@@ -1252,10 +1270,10 @@ jobs:
           const assert = require('node:assert/strict');
           const fs = require('node:fs');
           const path = require('node:path');
+          const zlib = require('node:zlib');
           const dir = process.env.STATE, learn = process.argv[2] === 'learn';
           const capture = learn || process.argv[2] === 'visual';
           const visualDir = capture ? path.join(process.env.RUNNER_TEMP || dir, 'elmo-visual-preview') : null;
-          if (visualDir) fs.mkdirSync(visualDir, {recursive:true});
           const origin = capture ? 'http://localhost:1518' : fs.readFileSync(dir+'/url','utf8').trim();
           const expectedOrigin = new URL(origin).origin;
           const proof = capture ? null : fs.readFileSync(dir+'/proof','utf8');
@@ -1263,6 +1281,9 @@ jobs:
           let phase = 'browser_launch';
           let responseDiagnostic = null;
           let browserDiagnostic = null;
+          let firstVisualFailure = null;
+          let manifestFailure = null;
+          let sentimentFixture = false;
           const prompt = 'What is the best AI monitoring tool for tracking brand visibility?';
           const visualTargets = [
             ['01-brand-home', '', 'Overview'],
@@ -1327,13 +1348,128 @@ jobs:
             publicLearn: {status:learn ? 'pending' : 'not-applicable', lastSuccessfulPage:null,
               operations:[], http:[], failure:null},
           };
+
+          const responseAnswer = 'Several platforms offer AI visibility tracking. Competitor Alpha and Competitor Beta are well-known options, each with different strengths in citation tracking.';
+          // Serializable predicate. Its return value is compared before and after capture, never published.
+          function readyContent({id, title, prompt, target, origin, responseAnswer, sentimentFixture}) {
+            const url = new URL(location.href);
+            const main = document.querySelector('main');
+            if (!main || url.origin !== origin || url.pathname.replace(/\/$/, '') !== target) return null;
+            const normalized = value => value.replace(/\s+/g, ' ').trim();
+            const text = node => normalized(node.innerText ?? node.textContent ?? '');
+            const visible = node => {
+              const rect = node.getBoundingClientRect();
+              const style = getComputedStyle(node);
+              return rect.width > 0 && rect.height > 0 && style.visibility === 'visible' && style.opacity !== '0';
+            };
+            const all = (selector, parent = main) => Array.from(parent.querySelectorAll(selector)).filter(visible);
+            const exact = (selector, value, parent = main) => all(selector, parent).find(node => text(node) === value);
+            const found = (selector, pattern, parent = main) => all(selector, parent).find(node => pattern.test(text(node)));
+            if (!exact('h1,h2,h3,h4,h5,h6,[role="heading"]', title)) return null;
+            if (all('[data-slot="skeleton"],[aria-busy="true"]').length) return null;
+            switch (id) {
+              case '01-brand-home': {
+                const tracked = found('span', /^[1-9]\d* prompts tracked$/);
+                const evaluations = found('span', /^[1-9][\d,]* evaluations$/);
+                return tracked && evaluations && exact('span', 'Competitor Alpha') ? text(tracked) + '|' + text(evaluations) : null;
+              }
+              case '02-visibility': {
+                if (url.searchParams.get('q') !== prompt ||
+                    found('p', /^(Evaluating for the first time|Results will appear here shortly\.)$/)) return null;
+                const rows = all('div[data-index]').filter(row => row.querySelector(':scope > div > [data-slot="card"]'));
+                if (rows.length !== 1) return null;
+                const card = rows[0].querySelector('[data-slot="card"]');
+                if (!card || !exact('[data-slot="card-title"]', prompt, card)) return null;
+                const value = found('span', /^(?:100|[1-9]?\d)% Visibility$/, card);
+                const chart = all('svg[aria-label="Visibility over time"]', card)[0];
+                if (!value || !chart) return null;
+                const rect = chart.getBoundingClientRect();
+                if (rect.top >= innerHeight || rect.bottom <= 0 || rect.left >= innerWidth || rect.right <= 0) return null;
+                const points = all('circle[cx][cy][r]', chart).filter(point => Number(point.getAttribute('r')) > 0);
+                if (!points.length) return null;
+                const geometry = points.map(point => [point.getAttribute('cx'), point.getAttribute('cy')].join(',')).join(';');
+                return [text(value), Math.round(rect.width), Math.round(rect.height), geometry].join('|');
+              }
+              case '03-responses':
+                return all('pre').some(node => text(node).includes(responseAnswer)) ? 'seeded-answer' : null;
+              case '04-citations': {
+                const card = all('[data-slot="card"]').find(node => exact('[data-slot="card-title"]', 'Top Cited Domains', node));
+                return card && exact('span,a,button', 'example.com', card) ? 'seeded-cited-domain' : null;
+              }
+              case '05-prompts':
+                return all('input[placeholder="Enter prompt text..."]').some(node => node.value === prompt)
+                  ? 'seeded-prompt-input' : null;
+              case '06-prompt-detail': {
+                const runs = found('span', /^[1-9][\d,]* runs in period$/);
+                return runs ? text(runs) : null;
+              }
+              case '07-share-of-voice': {
+                const card = all('[data-slot="card"]').find(node => exact('[data-slot="card-title"]', 'Share of Voice Leaderboard', node));
+                const row = card && all('tr', card).find(node => exact('span', 'Competitor Alpha', node));
+                return row && found('td', /^[1-9][\d,]*$/, row) && found('span', /^\d+(?:\.\d+)?%$/, row) ? text(row) : null;
+              }
+              case '08-sentiment':
+                return sentimentFixture && exact('[data-slot="card-content"]', 'No answers mention you for the selected filters yet.')
+                  ? 'loaded-with-no-seeded-assessments' : null;
+              case '09-opportunities':
+                return exact('h3', 'Publish a monitoring-tool comparison for unbranded discovery')
+                  ? 'seeded-recommendation' : null;
+              case '10-query-fan-out': {
+                const runCard = all('[data-slot="card-content"]').find(node => exact('div', 'Search Prompt Runs', node));
+                const count = runCard && found('div.tabular-nums', /^[1-9][\d,]*$/, runCard);
+                if (!count) return null;
+                if (exact('div', "No web queries in this period — the engines you track didn't expose any searches for these prompts and filters.")) {
+                  const knownCard = all('[data-slot="card-content"]').find(node => exact('div', 'Prompt Runs w/ Known Queries', node));
+                  return knownCard && exact('div.tabular-nums', '0', knownCard) ? text(count) + '|zero-queries' : null;
+                }
+                const seededPrompts = [prompt, 'Compare AI visibility platforms and their features', 'How do I optimize content for LLM citations?'];
+                const row = all('button[aria-expanded]').find(button => seededPrompts.includes(button.querySelector('[title]')?.getAttribute('title')) &&
+                  found('span', /^[1-9][\d,]* variations$/, button));
+                return row ? text(count) + '|' + text(row) : null;
+              }
+              default:
+                return null;
+            }
+          }
+          // Chromium emits non-interlaced 8-bit RGB or RGBA. Check the container and decode all scanlines before naming a PNG.
+          function validatePng(png) {
+            assert(png.length >= 57 && png.subarray(0,8).toString('hex') === '89504e470d0a1a0a');
+            assert(png.readUInt32BE(8) === 13 && png.toString('ascii',12,16) === 'IHDR');
+            const width = png.readUInt32BE(16), height = png.readUInt32BE(20);
+            const channels = {2:3,6:4}[png[25]];
+            assert(width > 0 && height > 0 && width*height <= 25000000 && png[24] === 8 && channels);
+            assert(png[26] === 0 && png[27] === 0 && png[28] === 0);
+            const parts = [];
+            let end = false;
+            for (let offset = 8; offset + 12 <= png.length;) {
+              const size = png.readUInt32BE(offset);
+              const next = offset + 12 + size;
+              assert(next <= png.length);
+              const type = png.toString('ascii',offset+4,offset+8);
+              if (typeof zlib.crc32 === 'function') {
+                assert.equal(zlib.crc32(png.subarray(offset+4,next-4)), png.readUInt32BE(next-4));
+              }
+              if (type === 'IDAT') parts.push(png.subarray(offset+8,next-4));
+              if (type === 'IEND') {
+                assert(size === 0 && next === png.length);
+                end = true;
+                break;
+              }
+              offset = next;
+            }
+            assert(end && parts.length > 0);
+            const stride = 1 + width*channels;
+            const rows = zlib.inflateSync(Buffer.concat(parts), {maxOutputLength:stride*height});
+            assert.equal(rows.length, stride*height);
+            for (let offset = 0; offset < rows.length; offset += stride) assert(rows[offset] <= 4);
+          }
           function saveManifest() {
             const pages = visualManifest.pages;
             const allSaved = pages.filter(page => page.screenshot === 'saved').length === visualTargets.length;
             const allPassed = pages.filter(page => page.status === 'passed').length === visualTargets.length;
             const pageFailed = pages.some(page => page.status === 'failed');
             const functionFailed = visualManifest.publicLearn.status === 'failed' || pages.some(page =>
-              ['response_fixture','network_idle'].includes(page.failure?.operation));
+              ['response_fixture','network_idle','seeded_content_ready','visibility_filter'].includes(page.failure?.operation));
             const functionPassed = allPassed && (!learn || visualManifest.publicLearn.status === 'passed');
             const finished = visualManifest.runFailure !== null;
             visualManifest.VISUAL_CAPTURE_STATUS = allSaved ? 'PASS' : finished || pageFailed ? 'FAIL' : 'PENDING';
@@ -1344,6 +1480,15 @@ jobs:
             const filename = path.join(visualDir, 'visual-manifest.json');
             fs.writeFileSync(filename + '.tmp', JSON.stringify(visualManifest, null, 2) + '\n', {mode:0o600});
             fs.renameSync(filename + '.tmp', filename);
+          }
+          function checkpointManifest() {
+            try { saveManifest(); }
+            catch (error) { manifestFailure ??= safeFailure(error); }
+          }
+          function requireManifest() {
+            if (!manifestFailure) return;
+            phase = 'manifest_write';
+            throw Error('Evidence manifest write failed');
           }
           async function captureLocalVisuals(browser) {
             const context = await browser.newContext({serviceWorkers:'block'});
@@ -1377,7 +1522,7 @@ jobs:
                   const write = (state) => {
                     record.currentUrl = safeCurrentUrl(page);
                     record.operations.push({ number, operation:name, state, at:new Date().toISOString(), currentUrl:record.currentUrl });
-                    saveManifest();
+                    checkpointManifest();
                   };
                   write('started');
                   const result = await action();
@@ -1428,25 +1573,46 @@ jobs:
                   await step('demo_marker', () => page.getByText('Demo',{exact:true}).first().waitFor({timeout:30000}));
                   await step('page_identity', () => page.getByRole('main').getByRole('heading',{name:title,exact:true}).first()
                     .waitFor({timeout:30000}));
+
+                  if (id === '02-visibility') {
+                    await step('visibility_filter', async () => {
+                      await page.getByPlaceholder('Search prompts...', {exact:true}).fill(prompt, {timeout:30000});
+                      await page.waitForURL(u => expected(u) && u.searchParams.get('q') === prompt, {timeout:30000});
+                      await page.locator('[data-index] [data-slot="card-title"]').filter({hasText:prompt}).first()
+                        .scrollIntoViewIfNeeded({timeout:30000});
+                    });
+                  }
+                  if (id === '03-responses') {
+                    await step('response_fixture', () => page.locator('pre').filter({hasText:/Several platforms offer AI visibility tracking/})
+                      .first().waitFor({timeout:30000}));
+                  }
                   await step('loading_placeholders', () => page.getByRole('main')
                     .locator('[data-slot="skeleton"]:visible, [aria-busy="true"]:visible').first().waitFor({state:'hidden',timeout:30000}));
+                  await step('network_idle', () => page.waitForLoadState('networkidle', {timeout:30000}));
+                  const readiness = {id, title, target, origin:expectedOrigin, prompt, responseAnswer, sentimentFixture};
+                  await step('seeded_content_ready', () => page.waitForFunction(readyContent, readiness, {timeout:30000}));
                   await step('screenshot', async () => {
                     assert(expected(new URL(page.url())));
+                    const before = await page.evaluate(readyContent, readiness);
+                    assert(before, 'Seeded content changed before capture');
                     const png = await page.screenshot({fullPage:true,animations:'disabled',timeout:20000});
                     assert(expected(new URL(page.url())));
-                    assert(png.length >= 24 && png.subarray(0,8).toString('hex') === '89504e470d0a1a0a');
-                    assert(png.toString('ascii',12,16) === 'IHDR' && png.readUInt32BE(16) > 0 && png.readUInt32BE(20) > 0);
+                    assert.equal(await page.evaluate(readyContent, readiness), before, 'Page identity or seeded content changed during capture');
+                    validatePng(png);
                     const filename = path.join(visualDir,id+'.png');
                     fs.writeFileSync(filename+'.tmp', png, {mode:0o600});
                     fs.renameSync(filename+'.tmp', filename);
                     record.file = id+'.png';
                     record.screenshot = 'saved';
+                    record.readiness = id === '02-visibility' ? 'filtered-seeded-prompt-chart'
+                      : id === '08-sentiment' ? 'seed-verified-no-assessments' : 'seeded-content-confirmed';
                   });
-                  if (id === '03-responses') {
-                    await step('response_fixture', () => page.locator('pre').filter({hasText:/Several platforms offer AI visibility tracking/})
-                      .first().waitFor({timeout:30000}));
+                  if (id === '02-visibility') {
+                    await step('visibility_filter_reset', async () => {
+                      await page.getByPlaceholder('Search prompts...', {exact:true}).fill('', {timeout:30000});
+                      await page.waitForURL(u => expected(u) && !u.searchParams.has('q'), {timeout:30000});
+                    });
                   }
-                  await step('network_idle', () => page.waitForLoadState('networkidle', {timeout:30000}));
                   record.status = 'passed';
                   visualManifest.lastSuccessfulPage = id;
                 } catch (error) {
@@ -1454,6 +1620,7 @@ jobs:
                   if (operation === 'screenshot' && record.screenshot !== 'saved') record.screenshot = 'failed';
                   record.failure = { operation, lastSuccessfulPage:visualManifest.lastSuccessfulPage, ...safeFailure(error) };
                   record.currentUrl = safeCurrentUrl(page);
+                  firstVisualFailure ??= {page:id, currentUrl:record.currentUrl, ...record.failure};
                   const last = record.operations.at(-1);
                   if (last?.state === 'started') {
                     record.operations.push({ ...last, state:'failed', at:new Date().toISOString(), currentUrl:record.currentUrl });
@@ -1463,7 +1630,7 @@ jobs:
                     observed.off('response', response);
                     observed.off('requestfailed', requestFailed);
                   }
-                  saveManifest();
+                  checkpointManifest();
                 }
               }
               phase = 'visual_page_gate';
@@ -1476,6 +1643,13 @@ jobs:
             }
           }
           async function main() {
+            if (capture) {
+              phase = 'visual_initialize';
+              fs.mkdirSync(visualDir, {recursive:true, mode:0o700});
+              try { sentimentFixture = fs.readFileSync(dir+'/visual-sentiment-fixture','utf8') === 'mentions-without-assessments\n'; }
+              catch (error) { if (error.code !== 'ENOENT') throw error; }
+              phase = 'browser_launch';
+            }
             const browser = await chromium.launch({args: ['--disable-background-networking']});
             let learningPage;
             let originalFailure;
@@ -1494,26 +1668,27 @@ jobs:
               });
               learning.operations.push(event('started'));
               // Closing must still run when diagnostics storage is unavailable.
-              if (!close) saveManifest();
+              if (!close) checkpointManifest();
               try {
                 const result = await action();
                 learning.operations.push(event('passed'));
-                if (!close) saveManifest();
+                if (!close) checkpointManifest();
                 return result;
               } catch (error) {
                 learning.operations.push(event('failed'));
                 learning.failure ??= {operation,number,currentUrl:safeCurrentUrl(learningPage), ...safeFailure(error)};
-                try { saveManifest(); } catch { /* preserve the primary browser exception */ }
+                checkpointManifest();
                 throw error;
               }
             }
             try {
               if (capture) {
                 await captureLocalVisuals(browser);
+                requireManifest();
                 if (!learn) return;
                 phase = 'public_learn_context';
                 visualManifest.publicLearn.status = 'running';
-                saveManifest();
+                checkpointManifest();
               }
               const context = await traceLearn('new_context', () => browser.newContext({serviceWorkers: 'block'}));
               const reads = new Set();
@@ -1711,7 +1886,8 @@ jobs:
                 fs.writeFileSync(dir+'/reads', JSON.stringify([...reads]));
                 fs.writeFileSync(dir+'/scripts', JSON.stringify([...scripts]));
                 visualManifest.publicLearn.status = 'passed';
-                saveManifest();
+                checkpointManifest();
+                requireManifest();
               }
             } catch (error) {
               originalFailure = error;
@@ -1730,20 +1906,42 @@ jobs:
                 if (!originalFailure) throw error;
               }
             }
-            if (learn) saveManifest();
+            if (learn) {
+              checkpointManifest();
+              requireManifest();
+            }
             if (!learn) fs.writeFileSync(dir+'/browser-pass','PASS');
           }
+
           main().catch(error => {
+            process.exitCode=1;
             if (capture) {
-              visualManifest.runFailure = {phase:visualManifest.publicLearn.failure?.operation ?? phase, ...safeFailure(error)};
-              try { saveManifest(); } catch { /* preserve the browser exit status */ }
+              const learnFailure = visualManifest.publicLearn.failure;
+              const primary = firstVisualFailure ?? learnFailure ?? {operation:phase,
+                ...(phase === 'manifest_write' && manifestFailure ? manifestFailure : safeFailure(error))};
+              visualManifest.runFailure = {phase:primary.operation, ...primary};
+              checkpointManifest();
+              try {
+                const filename = path.join(dir,'visual-browser-stage.json');
+                fs.writeFileSync(filename+'.tmp', JSON.stringify({
+                  primary, manifestWriteFailed:manifestFailure !== null,
+                  lastSuccessfulPage:visualManifest.lastSuccessfulPage,
+                }), {mode:0o600});
+                fs.renameSync(filename+'.tmp', filename);
+              } catch { /* stage() still records an independent LEARN_FAILED receipt */ }
             }
             const name = error && typeof error.name === 'string' && /^[A-Za-z]+$/.test(error.name) ? error.name : 'Error';
-            if (browserDiagnostic || responseDiagnostic) {
-              fs.writeFileSync(dir+'/browser-diagnostic.json', JSON.stringify({...browserDiagnostic,...responseDiagnostic}));
+            const writePrivateDiagnostics = () => {
+              if (browserDiagnostic || responseDiagnostic) {
+                fs.writeFileSync(dir+'/browser-diagnostic.json', JSON.stringify({...browserDiagnostic,...responseDiagnostic}));
+              }
+              fs.writeFileSync(dir+'/browser-failure', phase+'|'+name+'\n');
+            };
+            if (capture) {
+              try { writePrivateDiagnostics(); } catch { /* preserve the original failure */ }
+            } else {
+              writePrivateDiagnostics();
             }
-            fs.writeFileSync(dir+'/browser-failure', phase+'|'+name+'\n');
-            process.exitCode=1;
           });
           JS
           node "$WORK/e2e/preview-browser.cjs" "$browser_mode"
@@ -1754,8 +1952,124 @@ jobs:
             runtime remove_local elmo
           fi
 
+
+      - name: Record the local visual stage result without private logs
+        id: visual_diagnostic
+        if: always() && !cancelled() && steps.visual_preflight.outcome == 'success' && (inputs.run_mode == 'preview' || (inputs.run_mode == 'web-start' && inputs.visual_capture == true))
+        env:
+          MIGRATIONS_OUTCOME: ${{ steps.visual_migrations.outcome }}
+          LOCAL_WEB_OUTCOME: ${{ steps.local_web.outcome }}
+          DEMO_CHECKS_OUTCOME: ${{ steps.visual_demo_checks.outcome }}
+          BROWSER_OUTCOME: ${{ steps.visual_learn.outcome }}
+        run: |
+          umask 077
+          python3 -I - <<'PY'
+          import json, os, re
+          from pathlib import Path
+
+          state = Path(os.environ["STATE"])
+          visual = Path(os.environ["RUNNER_TEMP"]) / "elmo-visual-preview"
+          images = ("01-brand-home", "02-visibility", "03-responses", "04-citations", "05-prompts",
+                    "06-prompt-detail", "07-share-of-voice", "08-sentiment", "09-opportunities", "10-query-fan-out")
+          stages = set(("configure bridge firewall postgres pg_ready isolation postgres_dns database "
+                        "migrate_1 verify_1 migrate_2 verify_2 web_create web_start web_state web_dns "
+                        "web_evidence web_demo inventory local_health demo_health seed seed_check local_setup "
+                        "demo_tests revoke learn remove_local").split())
+
+          def private_receipt(name, limit):
+              file = state / name
+              try:
+                  if not file.is_symlink() and file.is_file() and file.stat().st_size <= limit:
+                      return file.read_text(encoding="utf-8")
+              except (OSError, UnicodeError):
+                  pass
+              return ""
+
+          def outcome(key):
+              value = os.environ.get(key, "")
+              return value if value in {"success", "failure", "skipped", "cancelled"} else "unknown"
+
+          outcomes = {stage: outcome(key) for stage, key in (
+              ("migration", "MIGRATIONS_OUTCOME"), ("local_web", "LOCAL_WEB_OUTCOME"),
+              ("demo_checks", "DEMO_CHECKS_OUTCOME"), ("browser", "BROWSER_OUTCOME"))}
+          primary = None
+          for line in private_receipt("visual-stage-failures", 8192).splitlines():
+              match = re.fullmatch(r"([a-z0-9_]+)\|(none|elmo|elmo_cloud|elmo_whitelabel)\|([1-9][0-9]{0,2})\|([A-Z0-9_]+)", line)
+              if match:
+                  name, db, code, category = match.groups()
+                  if name in stages and int(code) <= 255 and category in {name.upper() + "_FAILED", "PRIVATE_LOG_FAILED"}:
+                      primary = {"stage": name, "database": db, "exitCode": int(code), "category": category}
+                      break
+          if not primary and outcomes["browser"] != "success":
+              failed = next((stage for stage, value in outcomes.items() if value == "failure"), "setup")
+              primary = {"stage": failed, "category": failed.upper() + "_FAILED"}
+
+          browser = None
+          manifest_write_failed = False
+          if outcomes["browser"] == "failure":
+              try:
+                  receipt = json.loads(private_receipt("visual-browser-stage.json", 8192))
+              except ValueError:
+                  receipt = None
+              if isinstance(receipt, dict):
+                  manifest_write_failed = receipt.get("manifestWriteFailed") is True
+                  item = receipt.get("primary")
+                  if isinstance(item, dict):
+                      category = item.get("category")
+                      categories = {"PAGE_CRASHED", "TARGET_CLOSED", "NAVIGATION_NETWORK_ERROR", "TIMEOUT",
+                                    "ASSERTION_FAILED", "FILE_IO", "UNCLASSIFIED"}
+                      operation = item.get("operation")
+                      operations = set(("visual_initialize browser_launch visual_login visual_page_gate manifest_write "
+                                        "open_page link_visible click navigate destination demo_marker page_identity "
+                                        "loading_placeholders network_idle seeded_content_ready screenshot visibility_filter "
+                                        "visibility_filter_reset response_fixture response_fixture_diagnostic public_learn_context "
+                                        "new_context route_policy new_page navigation_timeout login_page login_page_diagnostic "
+                                        "login_redirect login_redirect_diagnostic session_check brand_home brand_demo_marker "
+                                        "visibility_heading prompt_detail_heading public_learn_outputs browser_close").split())
+                      route_labels = ("visibility", "responses", "citations", "prompts", "prompt_detail",
+                                      "share-of-voice", "sentiment", "opportunities", "query-fan-out")
+                      operations.update(prefix + label for prefix in (
+                          "link_visible_", "navigation_", "navigation_click_", "navigation_direct_",
+                          "url_", "demo_marker_", "networkidle_") for label in route_labels)
+                      if not isinstance(operation, str) or operation not in operations:
+                          operation = "browser_operation"
+                      page = item.get("page")
+                      latest = receipt.get("lastSuccessfulPage")
+                      browser = {"operation": operation, "category": category if isinstance(category, str)
+                                 and category in categories else "UNCLASSIFIED",
+                                 "page": page if page in images else None,
+                                 "lastSuccessfulPage": latest if latest in images else None}
+
+          def present(name):
+              file = visual / name
+              return not file.is_symlink() and file.is_file() and file.stat().st_size > 0
+
+          captured = [page + ".png" for page in images if present(page + ".png")]
+          manifest = present("visual-manifest.json")
+          # A hard exit can leave only the preceding check-point and no browser receipt.
+          incomplete = not manifest or manifest_write_failed or (outcomes["browser"] == "failure" and browser is None)
+          result = {
+              "format": "JX-ELMO-VISUAL-STAGE-001", "stepOutcomes": outcomes,
+              "primaryFailure": primary, "browserFailure": browser,
+              "validatedScreenshots": captured,
+              "manifest": {"present": manifest, "writeFailed": manifest_write_failed,
+                           "mayBeIncomplete": incomplete},
+              "VISUAL_CAPTURE_STATUS": ("PASS" if len(captured) == len(images) else "PARTIAL" if captured
+                                        else "FAIL" if outcomes["browser"] in {"success", "failure"} else "BLOCKED"),
+              "DEMO_17_STATUS": ("PASS" if outcomes["demo_checks"] == "success" else
+                                 "FAIL" if primary and primary["stage"] == "demo_tests" else "BLOCKED"),
+              "OVERALL_ACCEPTANCE_STATUS": ("PASS" if not primary and manifest and len(captured) == len(images) else
+                                            "FAIL" if primary or outcomes["browser"] == "success" else "BLOCKED"),
+          }
+          visual.mkdir(mode=0o700, exist_ok=True)
+          output = visual / "stage-diagnostic.json"
+          temporary = output.with_suffix(".json.tmp")
+          temporary.write_text(json.dumps(result, indent=2) + "\n", encoding="utf-8")
+          temporary.replace(output)
+          PY
+
       - name: Upload local Elmo visual preview screenshots
-        if: always() && (steps.visual_learn.outcome == 'success' || steps.visual_learn.outcome == 'failure')
+        if: always() && !cancelled() && steps.visual_preflight.outcome == 'success' && (inputs.run_mode == 'preview' || (inputs.run_mode == 'web-start' && inputs.visual_capture == true))
         uses: actions/upload-artifact@v4
         with:
           name: elmo-visual-preview-${{ github.run_number }}-${{ github.run_attempt }}
@@ -1771,6 +2085,7 @@ jobs:
             ${{ runner.temp }}/elmo-visual-preview/09-opportunities.png
             ${{ runner.temp }}/elmo-visual-preview/10-query-fan-out.png
             ${{ runner.temp }}/elmo-visual-preview/visual-manifest.json
+            ${{ runner.temp }}/elmo-visual-preview/stage-diagnostic.json
           if-no-files-found: error
           retention-days: 7
 
